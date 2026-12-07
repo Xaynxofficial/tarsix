@@ -33,6 +33,7 @@ dependencies = [
 name = "as-bench"
 version = "0.1.0"
 dependencies = [
+ "as-llm",
  "as-tensor",
 ]
 
@@ -47,6 +48,7 @@ dependencies = [
  "as-llm",
  "as-nn",
  "as-optim",
+ "as-serve",
  "as-tensor",
  "as-train",
  "as-vision",

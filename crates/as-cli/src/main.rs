@@ -9,17 +9,22 @@
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use as_accel::discover_backends;
 use as_autograd::Tape;
 use as_core::{DType, Error, MemoryLimits, Result};
 use as_io::deserialize_safetensors;
 use as_llm::{
-    ByteTokenizer, LlmConfig, LlmModel, SamplingConfig, Tokenizer, load_hf_model_dir,
+    ByteTokenizer, KvDType, LlmConfig, LlmModel, SamplingConfig, Tokenizer, load_hf_model_dir,
 };
 use as_nn::{Embedding, Linear, Module, Rng, TransformerBlock, cross_entropy_loss, gelu};
 use as_optim::{AdamW, CosineAnnealingLr, LrScheduler, Optimizer, clip_grad_norm};
+use as_serve::{InferenceServer, PagedEngineConfig, PagedLlmEngine, ServerConfig};
 use as_tensor::Tensor;
 use as_train::{
     DataLoader, Dataset, EpochMetrics, InMemoryDataset, MetricsTracker, Sample,
@@ -151,6 +156,7 @@ fn run() -> Result<()> {
                 })?;
             cmd_train_yolo(out_path, steps)
         }
+        "serve" => cmd_serve(args.get(2..).unwrap_or(&[])),
         "detect-yolo" => {
             let ckpt_path = args.get(2).ok_or_else(|| Error::InvalidArgument {
                 context: "as-cli detect-yolo",
@@ -181,6 +187,7 @@ fn print_help() {
     println!("  as-cli demo-llm [prompt]                         Run tiny RoPE/GQA/KV-Cache LLM demo");
     println!("  as-cli demo-chat [prompt]                        Train a mini Causal Transformer from scratch & chat");
     println!("  as-cli run-llm <model_dir> <prompt> [tok] [t]    Run any Llama/Qwen2/Mistral/SmolLM Safetensors model");
+    println!("  as-cli serve --model <dir> [--bind addr]         Serve an LLM via OpenAI HTTP/1.1 + SSE + PagedKV");
     println!("  as-cli train-yolo <out.asck> [steps]             Train YOLO ObjectDetector, save .asck + .svg");
     println!("  as-cli detect-yolo <model.asck> <image.ppm>      Detect objects in a PPM image using saved .asck");
     println!("  as-cli inspect-safetensors <path>                Safely inspect a .safetensors archive");
@@ -937,4 +944,125 @@ fn cmd_detect_yolo(ckpt_path: &str, img_path: &str) -> Result<()> {
     })?;
     println!("Saved visual detection overlay `{out_svg}`.");
     Ok(())
+}
+
+fn cmd_serve(args: &[String]) -> Result<()> {
+    let mut model_dir: Option<String> = None;
+    let mut bind_addr = "127.0.0.1:8080".to_owned();
+    let mut num_blocks: usize = 128;
+    let mut block_size: usize = 16;
+    let mut max_tokens: usize = 256;
+    let mut kv_dtype = KvDType::F16;
+    let mut use_q4 = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args.get(i).map_or("", String::as_str);
+        match arg {
+            "--model" => {
+                i += 1;
+                model_dir = args.get(i).cloned();
+            }
+            "--bind" => {
+                i += 1;
+                if let Some(addr) = args.get(i) {
+                    bind_addr = addr.clone();
+                }
+            }
+            "--blocks" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    num_blocks = v.parse().map_err(|_| Error::InvalidArgument {
+                        context: "as-cli serve",
+                        reason: "--blocks must be a positive integer".to_owned(),
+                    })?;
+                }
+            }
+            "--block-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    block_size = v.parse().map_err(|_| Error::InvalidArgument {
+                        context: "as-cli serve",
+                        reason: "--block-size must be a positive integer".to_owned(),
+                    })?;
+                }
+            }
+            "--max-tokens" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    max_tokens = v.parse().map_err(|_| Error::InvalidArgument {
+                        context: "as-cli serve",
+                        reason: "--max-tokens must be a positive integer".to_owned(),
+                    })?;
+                }
+            }
+            "--f32-kv" => {
+                kv_dtype = KvDType::F32;
+            }
+            "--q4" => {
+                use_q4 = true;
+            }
+            other if !other.starts_with("--") && model_dir.is_none() => {
+                model_dir = Some(other.to_owned());
+            }
+            other => {
+                return Err(Error::InvalidArgument {
+                    context: "as-cli serve",
+                    reason: format!(
+                        "unknown option `{other}`; usage: as-cli serve --model <hf_model_dir> [--bind 127.0.0.1:8080] [--blocks 128] [--block-size 16] [--max-tokens 256] [--f32-kv]"
+                    ),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    let dir = model_dir.ok_or_else(|| Error::InvalidArgument {
+        context: "as-cli serve",
+        reason: "usage: as-cli serve --model <hf_model_dir> [--bind 127.0.0.1:8080] [--blocks 128]"
+            .to_owned(),
+    })?;
+
+    println!("Loading HuggingFace model from `{dir}`...");
+    let mut loaded = load_hf_model_dir(&dir, 2048, MemoryLimits::default())?;
+    if use_q4 {
+        let before_mb = (loaded.model.weight_bytes() as f64) / (1024.0 * 1024.0);
+        loaded.model.quantize_q4()?;
+        let after_mb = (loaded.model.weight_bytes() as f64) / (1024.0 * 1024.0);
+        println!(
+            "Quantized linear projections to 4-bit Q4Linear: {before_mb:.2} MiB -> {after_mb:.2} MiB ({:.2}x compression)",
+            before_mb / after_mb.max(1e-6)
+        );
+    }
+    let model_name = Path::new(&dir)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tarsix-llm")
+        .to_owned();
+
+    let engine_cfg = PagedEngineConfig {
+        block_size,
+        num_blocks,
+        kv_dtype,
+        eos_token_id: Some(loaded.tokenizer.eos_id()),
+        max_output_tokens: max_tokens,
+        ..PagedEngineConfig::default()
+    };
+
+    let engine = PagedLlmEngine::start(loaded.model, Arc::new(loaded.tokenizer), engine_cfg)?;
+    let mut server = InferenceServer::new(ServerConfig {
+        bind_addr: bind_addr.clone(),
+        ..ServerConfig::default()
+    });
+    server.register_llm_model(model_name.clone(), engine)?;
+    let handle = server.start()?;
+
+    println!("TARSIX OpenAI-Compatible Inference Server listening on http://{}", handle.addr());
+    println!("  Model:      {model_name} (PagedKvCache: {num_blocks} blocks x {block_size} tokens, {kv_dtype:?}, APC enabled)");
+    println!("  Endpoints:  POST /v1/chat/completions (JSON & SSE), GET /v1/models, GET /health, GET /metrics");
+    println!("Press Ctrl+C to stop.");
+
+    loop {
+        thread::sleep(Duration::from_secs(60));
+    }
 }

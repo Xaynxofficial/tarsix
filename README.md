@@ -310,6 +310,14 @@ Reproducible measurements collected via `cargo run --release -p as-bench` on **A
 | `matmul_f32_256x256` | 0.492 | 0.528 | 0.800 | **68.15 GFLOP/s** |
 | `matmul_f32_512x512` | 3.870 | 3.831 | 5.203 | **69.37 GFLOP/s** |
 
+**LLM Serving (`PagedKvCache` + Fused `Q4Linear` + Automatic Prefix Caching, 4-layer GQA 4:1, `hidden=256`, 36-token prompt):**
+
+| Scenario | Weight / KV Footprint | TTFT (ms) | Decode / Speedup |
+| :--- | :--- | ---: | ---: |
+| `FP32 Dense + F32 PagedKV` | 10.51 MiB / 512 KiB | 49.81 | 32.6 tok/s |
+| `Q4Linear + F16 PagedKV (Cold)` | **2.34 MiB (4.48x)** / **256 KiB (2.00x)** | 34.12 | **522.8 tok/s (16x)** |
+| `Q4Linear + F16 + APC (32/36 hit)` | 2.34 MiB / 256 KiB | **5.38** | **6.34x TTFT speedup** |
+
 *All performance claims are strictly tied to reproducible workloads in [`crates/as-bench`](crates/as-bench).*
 
 ---

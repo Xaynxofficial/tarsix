@@ -164,8 +164,104 @@ impl Q4Linear {
         f32_bytes / (self.storage_bytes().max(1) as f64)
     }
 
-    /// Dequantizes 4-bit blocks and computes `x @ W_q4^T`.
+    /// Computes `x @ W_q4^T` using fused on-the-fly 4-bit block decoding (zero weight
+    /// dequantization buffer allocation on the fast path).
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let dims = x.dims();
+        let last_dim = dims.last().copied().unwrap_or(0);
+        if last_dim != self.in_features {
+            return Err(Error::ShapeMismatch {
+                context: "Q4Linear::forward",
+                expected: vec![self.in_features],
+                actual: dims.to_vec(),
+            });
+        }
+
+        let x_data = x.to_f32_vec()?;
+        let num_rows = x_data.len() / self.in_features;
+        let mut out_dims = dims.to_vec();
+        if let Some(last) = out_dims.last_mut() {
+            *last = self.out_features;
+        }
+
+        // Fast path: in_features is a multiple of Q4_BLOCK_SIZE (32) -> every output row is
+        // aligned to exact Q4 blocks, so we compute fused MatVec/MatMul with zero heap allocs
+        // for weights and 1 scale multiply per 32 weights.
+        if self.in_features.is_multiple_of(Q4_BLOCK_SIZE) {
+            let blocks_per_row = self.in_features / Q4_BLOCK_SIZE;
+            let bytes_per_block = Q4_BLOCK_SIZE / 2;
+            let mut out = vec![0.0f32; num_rows * self.out_features];
+
+            if num_rows == 1 {
+                for r in 0..self.out_features {
+                    let row_blk_base = r * blocks_per_row;
+                    let mut acc = 0.0f32;
+                    for b in 0..blocks_per_row {
+                        let blk_idx = row_blk_base + b;
+                        let scale = self.scales.get(blk_idx).map_or(1.0, |s| s.to_f32());
+                        let byte_base = blk_idx * bytes_per_block;
+                        let x_base = b * Q4_BLOCK_SIZE;
+                        let mut blk_dot = 0.0f32;
+                        for p in 0..bytes_per_block {
+                            let packed = self
+                                .packed_nibbles
+                                .get(byte_base + p)
+                                .copied()
+                                .unwrap_or(0x88);
+                            let q0 = f32::from(((packed & 0x0F) as i8) - 8);
+                            let q1 = f32::from((((packed >> 4) & 0x0F) as i8) - 8);
+                            let x0 = x_data.get(x_base + p * 2).copied().unwrap_or(0.0);
+                            let x1 = x_data.get(x_base + p * 2 + 1).copied().unwrap_or(0.0);
+                            blk_dot += q0 * x0 + q1 * x1;
+                        }
+                        acc += blk_dot * scale;
+                    }
+                    if let Some(slot) = out.get_mut(r) {
+                        *slot = acc;
+                    }
+                }
+            } else {
+                let mut blk_w = [0.0f32; Q4_BLOCK_SIZE];
+                for r in 0..self.out_features {
+                    let row_blk_base = r * blocks_per_row;
+                    for b in 0..blocks_per_row {
+                        let blk_idx = row_blk_base + b;
+                        let scale = self.scales.get(blk_idx).map_or(1.0, |s| s.to_f32());
+                        let byte_base = blk_idx * bytes_per_block;
+                        for p in 0..bytes_per_block {
+                            let packed = self
+                                .packed_nibbles
+                                .get(byte_base + p)
+                                .copied()
+                                .unwrap_or(0x88);
+                            if let Some(w0) = blk_w.get_mut(p * 2) {
+                                *w0 = f32::from(((packed & 0x0F) as i8) - 8) * scale;
+                            }
+                            if let Some(w1) = blk_w.get_mut(p * 2 + 1) {
+                                *w1 = f32::from((((packed >> 4) & 0x0F) as i8) - 8) * scale;
+                            }
+                        }
+                        let col_base = b * Q4_BLOCK_SIZE;
+                        for m in 0..num_rows {
+                            let x_off = m * self.in_features + col_base;
+                            if let Some(x_slice) = x_data.get(x_off..x_off + Q4_BLOCK_SIZE) {
+                                let mut dot = 0.0f32;
+                                for (&xv, &wv) in x_slice.iter().zip(blk_w.iter()) {
+                                    dot += xv * wv;
+                                }
+                                if let Some(slot) = out.get_mut(m * self.out_features + r) {
+                                    *slot += dot;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            return Tensor::from_f32(&out, out_dims);
+        }
+
+        // General fallback for non-32-aligned dimensions (e.g. tiny unit test shapes)
         let total_elems = self.out_features * self.in_features;
         let num_blocks = total_elems.div_ceil(Q4_BLOCK_SIZE);
         let mut deq = Vec::with_capacity(total_elems);
@@ -173,13 +269,14 @@ impl Q4Linear {
 
         for block_idx in 0..num_blocks {
             let block_len = (total_elems - block_idx * Q4_BLOCK_SIZE).min(Q4_BLOCK_SIZE);
-            let scale = self
-                .scales
-                .get(block_idx)
-                .map_or(1.0, |s| s.to_f32());
+            let scale = self.scales.get(block_idx).map_or(1.0, |s| s.to_f32());
             let pairs = block_len.div_ceil(2);
             for p in 0..pairs {
-                let packed = self.packed_nibbles.get(byte_cursor).copied().unwrap_or(0x88);
+                let packed = self
+                    .packed_nibbles
+                    .get(byte_cursor)
+                    .copied()
+                    .unwrap_or(0x88);
                 byte_cursor += 1;
                 let q0 = ((packed & 0x0F) as i8) - 8;
                 deq.push(f32::from(q0) * scale);

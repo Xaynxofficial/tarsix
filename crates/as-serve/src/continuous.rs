@@ -302,6 +302,23 @@ impl ContinuousBatcher {
         &self.completed
     }
 
+    /// Cancels a waiting or currently running sequence `seq_id`, immediately invoking
+    /// `generator.on_finish(seq_id)` if it was active so its KV blocks are reclaimed.
+    ///
+    /// Returns `true` if the sequence was found and cancelled.
+    pub fn cancel<G: StepGenerator>(&mut self, seq_id: u64, generator: &mut G) -> Result<bool> {
+        if let Some(pos) = self.waiting.iter().position(|r| r.seq_id == seq_id) {
+            self.waiting.remove(pos);
+            return Ok(true);
+        }
+        if let Some(pos) = self.running.iter().position(|s| s.seq_id == seq_id) {
+            self.running.remove(pos);
+            generator.on_finish(seq_id)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Executes a single iteration-level decode step:
     /// 1. Admits waiting requests into any open running slots (`<= max_running_seqs`)
     /// 2. Invokes `generator.step_batch(&running)` to produce 1 token per active sequence

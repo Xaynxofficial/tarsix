@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use as_core::{DType, Error, Result};
 use as_io::{JsonValue, parse_json};
@@ -14,6 +14,7 @@ use as_runtime::InferenceSession;
 use as_tensor::Tensor;
 
 use crate::batcher::{BatchConfig, DynamicBatcher};
+use crate::engine::PagedLlmEngine;
 use crate::http::{
     HttpRequest, HttpResponse, read_http_request, write_sse_data, write_sse_headers,
 };
@@ -31,6 +32,10 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Socket read timeout in milliseconds.
     pub read_timeout_ms: u64,
+    /// Per-token generation timeout in milliseconds for LLM requests.
+    pub request_timeout_ms: u64,
+    /// Maximum milliseconds to wait for in-flight requests to drain during graceful shutdown.
+    pub shutdown_drain_ms: u64,
     /// Dynamic batching configuration applied per registered model.
     pub batch_config: BatchConfig,
 }
@@ -43,6 +48,8 @@ impl Default for ServerConfig {
             max_header_bytes: 16 * 1024,
             max_body_bytes: 8 * 1024 * 1024,
             read_timeout_ms: 5_000,
+            request_timeout_ms: 30_000,
+            shutdown_drain_ms: 5_000,
             batch_config: BatchConfig::default(),
         }
     }
@@ -103,6 +110,7 @@ pub type ChatHandler = Arc<dyn Fn(&str, &str) -> Result<Vec<String>> + Send + Sy
 struct ServerState {
     config: ServerConfig,
     models: BTreeMap<String, Arc<DynamicBatcher>>,
+    llm_models: BTreeMap<String, Arc<PagedLlmEngine>>,
     chat_handler: Option<ChatHandler>,
     metrics: Arc<ServerMetrics>,
 }
@@ -111,6 +119,7 @@ struct ServerState {
 pub struct InferenceServer {
     config: ServerConfig,
     models: BTreeMap<String, Arc<DynamicBatcher>>,
+    llm_models: BTreeMap<String, Arc<PagedLlmEngine>>,
     chat_handler: Option<ChatHandler>,
 }
 
@@ -120,6 +129,7 @@ impl InferenceServer {
         Self {
             config,
             models: BTreeMap::new(),
+            llm_models: BTreeMap::new(),
             chat_handler: None,
         }
     }
@@ -139,6 +149,24 @@ impl InferenceServer {
         }
         let batcher = DynamicBatcher::start(session, self.config.batch_config)?;
         self.models.insert(name, Arc::new(batcher));
+        Ok(self)
+    }
+
+    /// Registers a [`PagedLlmEngine`] (Continuous Batching + PagedKvCache + APC) under `model_name`
+    /// for live `POST /v1/chat/completions` JSON & SSE token streaming.
+    pub fn register_llm_model(
+        &mut self,
+        model_name: impl Into<String>,
+        engine: PagedLlmEngine,
+    ) -> Result<&mut Self> {
+        let name = model_name.into();
+        if name.trim().is_empty() {
+            return Err(Error::InvalidArgument {
+                context: "InferenceServer::register_llm_model",
+                reason: "model_name cannot be empty".to_owned(),
+            });
+        }
+        self.llm_models.insert(name, Arc::new(engine));
         Ok(self)
     }
 
@@ -166,11 +194,13 @@ impl InferenceServer {
                 reason: format!("failed configuring listener: {e}"),
             })?;
 
+        let shutdown_drain_ms = self.config.shutdown_drain_ms;
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(ServerMetrics::default());
         let state = Arc::new(ServerState {
             config: self.config,
             models: self.models,
+            llm_models: self.llm_models,
             chat_handler: self.chat_handler,
             metrics: Arc::clone(&metrics),
         });
@@ -214,6 +244,7 @@ impl InferenceServer {
         Ok(ServerHandle {
             addr: local_addr,
             shutdown_flag,
+            shutdown_drain_ms,
             metrics,
             accept_thread: Some(accept_thread),
         })
@@ -224,6 +255,7 @@ impl InferenceServer {
 pub struct ServerHandle {
     addr: SocketAddr,
     shutdown_flag: Arc<AtomicBool>,
+    shutdown_drain_ms: u64,
     metrics: Arc<ServerMetrics>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -239,13 +271,20 @@ impl ServerHandle {
         &self.metrics
     }
 
-    /// Signals graceful shutdown and joins the accept thread.
+    /// Signals graceful shutdown, stops accepting new connections, and drains active
+    /// in-flight requests up to `shutdown_drain_ms`.
     pub fn shutdown(mut self) {
         self.shutdown_flag.store(true, Ordering::Release);
         // Unblock `listener.incoming()` cleanly with a loopback connection
         let _ = TcpStream::connect(self.addr);
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
+        }
+        let deadline = Instant::now() + Duration::from_millis(self.shutdown_drain_ms);
+        while self.metrics.inflight_connections.load(Ordering::Acquire) > 0
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -285,16 +324,20 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
-            let body = format!("{{\"status\":\"ok\",\"models\":{}}}", state.models.len());
+            let total_models = state.models.len() + state.llm_models.len();
+            let body = format!("{{\"status\":\"ok\",\"models\":{total_models}}}");
             let _ = HttpResponse::json(200, body).write_to(&mut stream);
         }
         ("GET", "/metrics") => {
-            let body = state.metrics.to_prometheus(state.models.len());
+            let total_models = state.models.len() + state.llm_models.len();
+            let mut body = state.metrics.to_prometheus(total_models);
+            append_llm_prometheus_metrics(&mut body, &state.llm_models);
             let _ = HttpResponse::text(200, body).write_to(&mut stream);
         }
         ("GET", "/v1/models") => {
             let mut body = String::from("{\"object\":\"list\",\"data\":[");
-            for (idx, name) in state.models.keys().enumerate() {
+            let mut idx = 0usize;
+            for name in state.models.keys().chain(state.llm_models.keys()) {
                 if idx > 0 {
                     body.push(',');
                 }
@@ -303,6 +346,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"tarsix\"}}",
                     escape_json(name)
                 );
+                idx += 1;
             }
             body.push_str("]}");
             let _ = HttpResponse::json(200, body).write_to(&mut stream);
@@ -415,24 +459,98 @@ fn handle_chat_completions(req: &HttpRequest, state: &ServerState, stream: &mut 
             return;
         }
     };
-    let model = json
-        .get("model")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("tarsix-default");
+    let model_opt = json.get("model").and_then(JsonValue::as_str);
+    let model = model_opt.unwrap_or("tarsix-default");
     let is_stream = json
         .get("stream")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
-    let prompt = json
-        .get("messages")
-        .and_then(JsonValue::as_array)
-        .and_then(|arr| arr.last())
-        .and_then(|m| m.get("content"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
+    let max_tokens = json
+        .get("max_tokens")
+        .and_then(JsonValue::as_u64)
+        .map(|n| n as usize);
+    let prompt = extract_chat_prompt(&json);
 
+    // 1. Prefer live PagedLlmEngine (ContinuousBatcher + PagedKvCache + APC)
+    let matched_engine = model_opt
+        .and_then(|name| state.llm_models.get(name))
+        .or_else(|| {
+            if state.llm_models.len() == 1 {
+                state.llm_models.values().next()
+            } else {
+                None
+            }
+        });
+
+    if let Some(engine) = matched_engine {
+        let mut token_stream = match engine.submit_prompt(&prompt, max_tokens) {
+            Ok(s) => s,
+            Err(e) => {
+                state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                let _ = HttpResponse::json(400, format!("{{\"error\":\"{e}\"}}")).write_to(stream);
+                return;
+            }
+        };
+
+        state
+            .metrics
+            .chat_completions_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        let token_timeout = Duration::from_millis(state.config.request_timeout_ms);
+        if is_stream {
+            if write_sse_headers(stream).is_err() {
+                return;
+            }
+            loop {
+                let tok = match token_stream.next_token_timeout(token_timeout) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => break,
+                    Err(e) => {
+                        state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        let err_chunk = format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string()));
+                        let _ = write_sse_data(stream, &err_chunk);
+                        break;
+                    }
+                };
+                let chunk = format!(
+                    "{{\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}}}}]}}",
+                    escape_json(model),
+                    escape_json(&tok)
+                );
+                if write_sse_data(stream, &chunk).is_err() {
+                    // Client disconnected mid-stream -> TokenStream::drop cancels & frees KV blocks
+                    return;
+                }
+            }
+            let _ = write_sse_data(stream, "[DONE]");
+        } else {
+            let mut full = String::new();
+            loop {
+                match token_stream.next_token_timeout(token_timeout) {
+                    Ok(Some(t)) => full.push_str(&t),
+                    Ok(None) => break,
+                    Err(e) => {
+                        state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        let _ = HttpResponse::json(504, format!("{{\"error\":\"{e}\"}}"))
+                            .write_to(stream);
+                        return;
+                    }
+                }
+            }
+            let body = format!(
+                "{{\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}]}}",
+                escape_json(model),
+                escape_json(&full)
+            );
+            let _ = HttpResponse::json(200, body).write_to(stream);
+        }
+        return;
+    }
+
+    // 2. Fallback to custom ChatHandler or default readiness response
     let tokens = if let Some(handler) = &state.chat_handler {
-        match handler(model, prompt) {
+        match handler(model, &prompt) {
             Ok(t) => t,
             Err(e) => {
                 state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -472,6 +590,92 @@ fn handle_chat_completions(req: &HttpRequest, state: &ServerState, stream: &mut 
             escape_json(&full)
         );
         let _ = HttpResponse::json(200, body).write_to(stream);
+    }
+}
+
+fn extract_chat_prompt(json: &JsonValue) -> String {
+    let Some(messages) = json.get("messages").and_then(JsonValue::as_array) else {
+        return String::new();
+    };
+    if messages.len() == 1 {
+        return messages
+            .first()
+            .and_then(|m| m.get("content"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+    }
+    let mut prompt = String::new();
+    for msg in messages {
+        let role = msg
+            .get("role")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("user");
+        let content = msg
+            .get("content")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if !prompt.is_empty() {
+            prompt.push('\n');
+        }
+        let _ = write!(prompt, "{role}: {content}");
+    }
+    prompt
+}
+
+fn append_llm_prometheus_metrics(
+    out: &mut String,
+    llm_models: &BTreeMap<String, Arc<PagedLlmEngine>>,
+) {
+    if llm_models.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "# TYPE tarsix_kv_blocks_total gauge");
+    let _ = writeln!(out, "# TYPE tarsix_kv_blocks_used gauge");
+    let _ = writeln!(out, "# TYPE tarsix_kv_blocks_free gauge");
+    let _ = writeln!(out, "# TYPE tarsix_kv_prefix_cached_blocks gauge");
+    let _ = writeln!(out, "# TYPE tarsix_kv_prefix_cache_hits_total counter");
+    let _ = writeln!(out, "# TYPE tarsix_llm_tokens_generated_total counter");
+    let _ = writeln!(out, "# TYPE tarsix_llm_cancelled_sequences_total counter");
+
+    for (name, engine) in llm_models {
+        let label = escape_json(name);
+        let t = engine.telemetry();
+        let _ = writeln!(
+            out,
+            "tarsix_kv_blocks_total{{model=\"{label}\"}} {}",
+            t.total_blocks.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "tarsix_kv_blocks_used{{model=\"{label}\"}} {}",
+            t.used_blocks.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "tarsix_kv_blocks_free{{model=\"{label}\"}} {}",
+            t.free_blocks.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "tarsix_kv_prefix_cached_blocks{{model=\"{label}\"}} {}",
+            t.cached_prefix_blocks.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "tarsix_kv_prefix_cache_hits_total{{model=\"{label}\"}} {}",
+            t.prefix_cache_hits.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "tarsix_llm_tokens_generated_total{{model=\"{label}\"}} {}",
+            t.tokens_generated.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "tarsix_llm_cancelled_sequences_total{{model=\"{label}\"}} {}",
+            t.cancelled_sequences.load(Ordering::Relaxed)
+        );
     }
 }
 

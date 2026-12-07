@@ -5,6 +5,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use as_llm::{LlmConfig, LlmModel};
 use as_tensor::{DType, Result, Tensor};
 
 struct BenchStats {
@@ -176,5 +177,109 @@ fn main() -> Result<()> {
         );
     }
 
+    run_llm_paged_benchmarks()?;
+    Ok(())
+}
+
+fn run_llm_paged_benchmarks() -> Result<()> {
+    println!();
+    println!("=== LLM Inference Benchmarks (PagedKvCache + Q4Linear + Automatic Prefix Caching) ===");
+    let cfg = LlmConfig {
+        vocab_size: 1024,
+        hidden_size: 256,
+        num_layers: 4,
+        num_heads: 8,
+        num_kv_heads: 2, // 4:1 GQA
+        intermediate_size: 512,
+        max_seq_len: 256,
+        rms_norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+    };
+
+    let f32_model = LlmModel::new(cfg.clone(), 42)?;
+    let mut q4_model = f32_model.clone();
+    q4_model.quantize_q4()?;
+
+    let f32_mb = (f32_model.weight_bytes() as f64) / (1024.0 * 1024.0);
+    let q4_mb = (q4_model.weight_bytes() as f64) / (1024.0 * 1024.0);
+    let f32_kv = f32_model.new_paged_kv_cache(16, 16)?;
+    let f16_kv = q4_model.new_paged_kv_cache_f16(16, 16)?;
+
+    println!(
+        "Model weights:   FP32 {:.2} MiB -> Q4 {:.2} MiB ({:.2}x compression)",
+        f32_mb,
+        q4_mb,
+        f32_mb / q4_mb.max(1e-6)
+    );
+    println!(
+        "KV-Cache (256t): FP32 {:.2} KiB -> F16 {:.2} KiB (2.00x reduction)",
+        (f32_kv.pool_bytes() as f64) / 1024.0,
+        (f16_kv.pool_bytes() as f64) / 1024.0,
+    );
+
+    let prompt: Vec<usize> = (1..=36).collect(); // 32-token shared prefix (2 blocks) + 4 suffix tokens
+    let decode_steps = 16usize;
+
+    // 1. FP32 Dense + F32 PagedKV decode throughput
+    let mut cache_f32 = f32_model.new_paged_kv_cache(16, 16)?;
+    cache_f32.allocate_sequence(1)?;
+    let t_prefill_f32 = Instant::now();
+    let _ = black_box(f32_model.forward_paged(&prompt, 1, &mut cache_f32)?);
+    let cold_ttft_f32_ms = t_prefill_f32.elapsed().as_secs_f64() * 1e3;
+
+    let t_dec_f32 = Instant::now();
+    for step in 0..decode_steps {
+        let out = f32_model.forward_paged(&[(step % 64) + 1], 1, &mut cache_f32)?;
+        black_box(out);
+    }
+    let dec_f32_tok_s = (decode_steps as f64) / t_dec_f32.elapsed().as_secs_f64().max(1e-9);
+
+    // 2. Q4 + F16 PagedKV cold prefill, APC warm prefill, and decode throughput
+    let mut cache_q4 = q4_model.new_paged_kv_cache_f16(16, 16)?;
+    cache_q4.allocate_sequence_with_prefix(1, &prompt)?;
+    let t_cold_q4 = Instant::now();
+    let _ = black_box(q4_model.forward_paged(&prompt, 1, &mut cache_q4)?);
+    let cold_ttft_q4_ms = t_cold_q4.elapsed().as_secs_f64() * 1e3;
+    cache_q4.register_prefix_blocks(1, &prompt)?;
+
+    let t_dec_q4 = Instant::now();
+    for step in 0..decode_steps {
+        let out = q4_model.forward_paged(&[(step % 64) + 1], 1, &mut cache_q4)?;
+        black_box(out);
+    }
+    let dec_q4_tok_s = (decode_steps as f64) / t_dec_q4.elapsed().as_secs_f64().max(1e-9);
+    cache_q4.free_sequence(1)?;
+
+    // APC warm prefill: same 32-token system prompt + 4 different user tokens
+    let mut prompt2: Vec<usize> = (1..=32).collect();
+    prompt2.extend_from_slice(&[100, 101, 102, 103]);
+    let matched = cache_q4.allocate_sequence_with_prefix(2, &prompt2)?;
+    let t_warm_q4 = Instant::now();
+    let _ = black_box(q4_model.forward_paged(
+        prompt2.get(matched..).unwrap_or(&[]),
+        2,
+        &mut cache_q4,
+    )?);
+    let warm_ttft_q4_ms = t_warm_q4.elapsed().as_secs_f64() * 1e3;
+
+    println!(
+        "{:<34} {:>12} {:>16}",
+        "LLM Scenario", "TTFT (ms)", "Decode / Speedup"
+    );
+    println!("{}", "-".repeat(66));
+    println!(
+        "{:<34} {:>12.2} {:>12.1} tok/s",
+        "FP32 Dense + F32 PagedKV", cold_ttft_f32_ms, dec_f32_tok_s
+    );
+    println!(
+        "{:<34} {:>12.2} {:>12.1} tok/s",
+        "Q4Linear + F16 PagedKV (Cold)", cold_ttft_q4_ms, dec_q4_tok_s
+    );
+    println!(
+        "{:<34} {:>12.2} {:>12.2}x TTFT",
+        format!("Q4Linear + F16 + APC ({matched}/36 hit)"),
+        warm_ttft_q4_ms,
+        cold_ttft_q4_ms / warm_ttft_q4_ms.max(1e-6)
+    );
     Ok(())
 }

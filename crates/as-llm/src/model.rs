@@ -7,6 +7,7 @@ use as_tensor::Tensor;
 
 use crate::kv_cache::KvCache;
 use crate::paged_kv::{PagedKvCache, PagedKvConfig};
+use crate::quant::Q4Linear;
 use crate::rope::RoPECache;
 use crate::sampler::{SamplingConfig, sample_next_token};
 
@@ -35,19 +36,76 @@ pub struct LlmConfig {
 }
 
 #[derive(Debug, Clone)]
+enum LinearWeight {
+    Dense(Tensor),
+    Q4(Q4Linear),
+}
+
+impl LinearWeight {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(w) => linear_no_bias(x, w),
+            Self::Q4(q) => q.forward(x),
+        }
+    }
+
+    fn forward_opt_bias(&self, x: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+        let out = self.forward(x)?;
+        match bias {
+            Some(b) => out.add(b),
+            None => Ok(out),
+        }
+    }
+
+    fn quantize_to_q4(&mut self) -> Result<()> {
+        if let Self::Dense(w) = self {
+            let q4 = Q4Linear::from_f32_weight(w)?;
+            *self = Self::Q4(q4);
+        }
+        Ok(())
+    }
+
+    fn storage_bytes(&self) -> usize {
+        match self {
+            Self::Dense(w) => w.numel() * DType::F32.size_in_bytes(),
+            Self::Q4(q) => q.storage_bytes(),
+        }
+    }
+
+    fn is_q4(&self) -> bool {
+        matches!(self, Self::Q4(_))
+    }
+
+    fn load_dense(&mut self, src: &Tensor, name: &str) -> Result<()> {
+        match self {
+            Self::Dense(dst) => {
+                validate_same_shape(src, dst, name)?;
+                *dst = src.to_dtype(DType::F32)?;
+                Ok(())
+            }
+            Self::Q4(_) => {
+                let dense = src.to_dtype(DType::F32)?;
+                *self = Self::Q4(Q4Linear::from_f32_weight(&dense)?);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct DecoderLayer {
-    attn_norm: Tensor,    // [hidden]
-    w_q: Tensor,          // [hidden, hidden]
-    b_q: Option<Tensor>,  // [hidden] (used by Qwen2 / Qwen2.5)
-    w_k: Tensor,          // [kv_dim, hidden]
-    b_k: Option<Tensor>,  // [kv_dim]
-    w_v: Tensor,          // [kv_dim, hidden]
-    b_v: Option<Tensor>,  // [kv_dim]
-    w_o: Tensor,          // [hidden, hidden]
-    ffn_norm: Tensor,     // [hidden]
-    w_gate: Tensor,       // [intermediate, hidden]
-    w_up: Tensor,         // [intermediate, hidden]
-    w_down: Tensor,       // [hidden, intermediate]
+    attn_norm: Tensor,        // [hidden]
+    w_q: LinearWeight,        // [hidden, hidden]
+    b_q: Option<Tensor>,      // [hidden] (used by Qwen2 / Qwen2.5)
+    w_k: LinearWeight,        // [kv_dim, hidden]
+    b_k: Option<Tensor>,      // [kv_dim]
+    w_v: LinearWeight,        // [kv_dim, hidden]
+    b_v: Option<Tensor>,      // [kv_dim]
+    w_o: LinearWeight,        // [hidden, hidden]
+    ffn_norm: Tensor,         // [hidden]
+    w_gate: LinearWeight,     // [intermediate, hidden]
+    w_up: LinearWeight,       // [intermediate, hidden]
+    w_down: LinearWeight,     // [hidden, intermediate]
 }
 
 /// Complete autoregressive Transformer decoder language model.
@@ -57,7 +115,7 @@ pub struct LlmModel {
     token_embeddings: Tensor, // [vocab_size, hidden_size]
     layers: Vec<DecoderLayer>,
     final_norm: Tensor,       // [hidden_size]
-    lm_head: Tensor,          // [vocab_size, hidden_size]
+    lm_head: LinearWeight,    // [vocab_size, hidden_size]
     rope: RoPECache,
 }
 
@@ -88,72 +146,72 @@ impl LlmModel {
             DType::F32,
             &mut rng,
         )?;
-        let lm_head = xavier_uniform(
+        let lm_head = LinearWeight::Dense(xavier_uniform(
             vec![config.vocab_size, config.hidden_size],
             config.hidden_size,
             config.vocab_size,
             DType::F32,
             &mut rng,
-        )?;
+        )?);
         let final_norm = Tensor::ones(vec![config.hidden_size], DType::F32)?;
 
         let mut layers = Vec::with_capacity(config.num_layers);
         for _ in 0..config.num_layers {
             layers.push(DecoderLayer {
                 attn_norm: Tensor::ones(vec![config.hidden_size], DType::F32)?,
-                w_q: xavier_uniform(
+                w_q: LinearWeight::Dense(xavier_uniform(
                     vec![config.hidden_size, config.hidden_size],
                     config.hidden_size,
                     config.hidden_size,
                     DType::F32,
                     &mut rng,
-                )?,
+                )?),
                 b_q: None,
-                w_k: xavier_uniform(
+                w_k: LinearWeight::Dense(xavier_uniform(
                     vec![kv_dim, config.hidden_size],
                     config.hidden_size,
                     kv_dim,
                     DType::F32,
                     &mut rng,
-                )?,
+                )?),
                 b_k: None,
-                w_v: xavier_uniform(
+                w_v: LinearWeight::Dense(xavier_uniform(
                     vec![kv_dim, config.hidden_size],
                     config.hidden_size,
                     kv_dim,
                     DType::F32,
                     &mut rng,
-                )?,
+                )?),
                 b_v: None,
-                w_o: xavier_uniform(
+                w_o: LinearWeight::Dense(xavier_uniform(
                     vec![config.hidden_size, config.hidden_size],
                     config.hidden_size,
                     config.hidden_size,
                     DType::F32,
                     &mut rng,
-                )?,
+                )?),
                 ffn_norm: Tensor::ones(vec![config.hidden_size], DType::F32)?,
-                w_gate: xavier_uniform(
+                w_gate: LinearWeight::Dense(xavier_uniform(
                     vec![config.intermediate_size, config.hidden_size],
                     config.hidden_size,
                     config.intermediate_size,
                     DType::F32,
                     &mut rng,
-                )?,
-                w_up: xavier_uniform(
+                )?),
+                w_up: LinearWeight::Dense(xavier_uniform(
                     vec![config.intermediate_size, config.hidden_size],
                     config.hidden_size,
                     config.intermediate_size,
                     DType::F32,
                     &mut rng,
-                )?,
-                w_down: xavier_uniform(
+                )?),
+                w_down: LinearWeight::Dense(xavier_uniform(
                     vec![config.hidden_size, config.intermediate_size],
                     config.intermediate_size,
                     config.hidden_size,
                     DType::F32,
                     &mut rng,
-                )?,
+                )?),
             });
         }
 
@@ -178,14 +236,13 @@ impl LlmModel {
             self.final_norm = t.to_dtype(DType::F32)?;
         }
         if let Some(t) = archive.tensors.get("lm_head.weight") {
-            validate_same_shape(t, &self.lm_head, "lm_head.weight")?;
-            self.lm_head = t.to_dtype(DType::F32)?;
+            self.lm_head.load_dense(t, "lm_head.weight")?;
         } else if archive.tensors.contains_key("model.embed_tokens.weight") {
             // Tied word embeddings (used by SmolLM2, Qwen2.5-0.5B, Gemma, etc.)
-            self.lm_head = self.token_embeddings.clone();
+            self.lm_head = LinearWeight::Dense(self.token_embeddings.clone());
         }
         for (i, layer) in self.layers.iter_mut().enumerate() {
-            let load_opt = |suffix: &str, target: &mut Tensor| -> Result<()> {
+            let load_norm = |suffix: &str, target: &mut Tensor| -> Result<()> {
                 let key = format!("model.layers.{i}.{suffix}");
                 if let Some(t) = archive.tensors.get(&key) {
                     validate_same_shape(t, target, &key)?;
@@ -193,15 +250,22 @@ impl LlmModel {
                 }
                 Ok(())
             };
-            load_opt("input_layernorm.weight", &mut layer.attn_norm)?;
-            load_opt("self_attn.q_proj.weight", &mut layer.w_q)?;
-            load_opt("self_attn.k_proj.weight", &mut layer.w_k)?;
-            load_opt("self_attn.v_proj.weight", &mut layer.w_v)?;
-            load_opt("self_attn.o_proj.weight", &mut layer.w_o)?;
-            load_opt("post_attention_layernorm.weight", &mut layer.ffn_norm)?;
-            load_opt("mlp.gate_proj.weight", &mut layer.w_gate)?;
-            load_opt("mlp.up_proj.weight", &mut layer.w_up)?;
-            load_opt("mlp.down_proj.weight", &mut layer.w_down)?;
+            let load_lin = |suffix: &str, target: &mut LinearWeight| -> Result<()> {
+                let key = format!("model.layers.{i}.{suffix}");
+                if let Some(t) = archive.tensors.get(&key) {
+                    target.load_dense(t, &key)?;
+                }
+                Ok(())
+            };
+            load_norm("input_layernorm.weight", &mut layer.attn_norm)?;
+            load_lin("self_attn.q_proj.weight", &mut layer.w_q)?;
+            load_lin("self_attn.k_proj.weight", &mut layer.w_k)?;
+            load_lin("self_attn.v_proj.weight", &mut layer.w_v)?;
+            load_lin("self_attn.o_proj.weight", &mut layer.w_o)?;
+            load_norm("post_attention_layernorm.weight", &mut layer.ffn_norm)?;
+            load_lin("mlp.gate_proj.weight", &mut layer.w_gate)?;
+            load_lin("mlp.up_proj.weight", &mut layer.w_up)?;
+            load_lin("mlp.down_proj.weight", &mut layer.w_down)?;
 
             // Optional Q/K/V biases (Qwen2 / Qwen2.5 architectures)
             for (suffix, slot) in [
@@ -221,6 +285,50 @@ impl LlmModel {
     /// Returns the model's [`LlmConfig`].
     pub fn config(&self) -> &LlmConfig {
         &self.config
+    }
+
+    /// Quantizes all decoder linear projections (`q/k/v/o/gate/up/down`) and `lm_head`
+    /// in-place to 4-bit block-wise [`Q4Linear`], reducing weight memory by ~6–7x and
+    /// enabling fused on-the-fly Q4 MatVec decoding.
+    pub fn quantize_q4(&mut self) -> Result<()> {
+        for layer in &mut self.layers {
+            layer.w_q.quantize_to_q4()?;
+            layer.w_k.quantize_to_q4()?;
+            layer.w_v.quantize_to_q4()?;
+            layer.w_o.quantize_to_q4()?;
+            layer.w_gate.quantize_to_q4()?;
+            layer.w_up.quantize_to_q4()?;
+            layer.w_down.quantize_to_q4()?;
+        }
+        self.lm_head.quantize_to_q4()?;
+        Ok(())
+    }
+
+    /// Returns `true` if the model's linear projections are stored in 4-bit `Q4Linear` format.
+    pub fn is_quantized_q4(&self) -> bool {
+        self.lm_head.is_q4()
+    }
+
+    /// Returns total model parameter storage size in bytes (embeddings + norms + linear weights).
+    pub fn weight_bytes(&self) -> usize {
+        let mut bytes = self.token_embeddings.numel() * DType::F32.size_in_bytes()
+            + self.final_norm.numel() * DType::F32.size_in_bytes()
+            + self.lm_head.storage_bytes();
+        for layer in &self.layers {
+            bytes += layer.attn_norm.numel() * DType::F32.size_in_bytes();
+            bytes += layer.ffn_norm.numel() * DType::F32.size_in_bytes();
+            bytes += layer.w_q.storage_bytes()
+                + layer.w_k.storage_bytes()
+                + layer.w_v.storage_bytes()
+                + layer.w_o.storage_bytes()
+                + layer.w_gate.storage_bytes()
+                + layer.w_up.storage_bytes()
+                + layer.w_down.storage_bytes();
+            for b in [&layer.b_q, &layer.b_k, &layer.b_v].into_iter().flatten() {
+                bytes += b.numel() * DType::F32.size_in_bytes();
+            }
+        }
+        bytes
     }
 
     /// Allocates a fresh [`KvCache`] sized for this model (`num_kv_heads` for GQA memory savings).
@@ -324,13 +432,19 @@ impl LlmModel {
             let normed = rms_norm(&h, &layer.attn_norm, self.config.rms_norm_eps)?;
 
             // 2. Q, K, V projections
-            let q = linear_opt_bias(&normed, &layer.w_q, layer.b_q.as_ref())?
+            let q = layer
+                .w_q
+                .forward_opt_bias(&normed, layer.b_q.as_ref())?
                 .reshape(vec![1, seq_len, self.config.num_heads, head_dim])?
                 .transpose(1, 2)?; // [1, H, T, Hd]
-            let k = linear_opt_bias(&normed, &layer.w_k, layer.b_k.as_ref())?
+            let k = layer
+                .w_k
+                .forward_opt_bias(&normed, layer.b_k.as_ref())?
                 .reshape(vec![1, seq_len, self.config.num_kv_heads, head_dim])?
                 .transpose(1, 2)?; // [1, H_kv, T, Hd]
-            let v = linear_opt_bias(&normed, &layer.w_v, layer.b_v.as_ref())?
+            let v = layer
+                .w_v
+                .forward_opt_bias(&normed, layer.b_v.as_ref())?
                 .reshape(vec![1, seq_len, self.config.num_kv_heads, head_dim])?
                 .transpose(1, 2)?;
 
@@ -382,19 +496,19 @@ impl LlmModel {
             }
 
             let attn_out = Tensor::from_f32(&attn_buf, vec![1, seq_len, self.config.hidden_size])?;
-            let proj = linear_no_bias(&attn_out, &layer.w_o)?;
+            let proj = layer.w_o.forward(&attn_out)?;
             h = h.add(&proj)?;
 
             // 5. Pre-FFN RMSNorm + SwiGLU FFN
             let normed2 = rms_norm(&h, &layer.ffn_norm, self.config.rms_norm_eps)?;
-            let gate = silu_tensor(&linear_no_bias(&normed2, &layer.w_gate)?)?;
-            let up = linear_no_bias(&normed2, &layer.w_up)?;
-            let ffn = linear_no_bias(&gate.mul(&up)?, &layer.w_down)?;
+            let gate = silu_tensor(&layer.w_gate.forward(&normed2)?)?;
+            let up = layer.w_up.forward(&normed2)?;
+            let ffn = layer.w_down.forward(&gate.mul(&up)?)?;
             h = h.add(&ffn)?;
         }
 
         let final_h = rms_norm(&h, &self.final_norm, self.config.rms_norm_eps)?;
-        linear_no_bias(&final_h, &self.lm_head)
+        self.lm_head.forward(&final_h)
     }
 
     /// Runs a forward pass over `token_ids` (batch size 1, length `seq_len`),
@@ -419,13 +533,19 @@ impl LlmModel {
             let normed = rms_norm(&h, &layer.attn_norm, self.config.rms_norm_eps)?;
 
             // 2. Q, K, V projections (GQA + optional Qwen2 biases)
-            let q = linear_opt_bias(&normed, &layer.w_q, layer.b_q.as_ref())?
+            let q = layer
+                .w_q
+                .forward_opt_bias(&normed, layer.b_q.as_ref())?
                 .reshape(vec![1, seq_len, self.config.num_heads, head_dim])?
                 .transpose(1, 2)?; // [1, H, T, Hd]
-            let k = linear_opt_bias(&normed, &layer.w_k, layer.b_k.as_ref())?
+            let k = layer
+                .w_k
+                .forward_opt_bias(&normed, layer.b_k.as_ref())?
                 .reshape(vec![1, seq_len, self.config.num_kv_heads, head_dim])?
                 .transpose(1, 2)?; // [1, H_kv, T, Hd]
-            let v = linear_opt_bias(&normed, &layer.w_v, layer.b_v.as_ref())?
+            let v = layer
+                .w_v
+                .forward_opt_bias(&normed, layer.b_v.as_ref())?
                 .reshape(vec![1, seq_len, self.config.num_kv_heads, head_dim])?
                 .transpose(1, 2)?;
 
@@ -458,19 +578,19 @@ impl LlmModel {
                 .matmul(&v_full)?
                 .transpose(1, 2)?
                 .reshape(vec![1, seq_len, self.config.hidden_size])?;
-            let proj = linear_no_bias(&attn_out, &layer.w_o)?;
+            let proj = layer.w_o.forward(&attn_out)?;
             h = h.add(&proj)?;
 
             // 6. Pre-FFN RMSNorm + SwiGLU FFN
             let normed2 = rms_norm(&h, &layer.ffn_norm, self.config.rms_norm_eps)?;
-            let gate = silu_tensor(&linear_no_bias(&normed2, &layer.w_gate)?)?;
-            let up = linear_no_bias(&normed2, &layer.w_up)?;
-            let ffn = linear_no_bias(&gate.mul(&up)?, &layer.w_down)?;
+            let gate = silu_tensor(&layer.w_gate.forward(&normed2)?)?;
+            let up = layer.w_up.forward(&normed2)?;
+            let ffn = layer.w_down.forward(&gate.mul(&up)?)?;
             h = h.add(&ffn)?;
         }
 
         let final_h = rms_norm(&h, &self.final_norm, self.config.rms_norm_eps)?;
-        linear_no_bias(&final_h, &self.lm_head)
+        self.lm_head.forward(&final_h)
     }
 
     /// Runs autoregressive streaming generation using KV-Cache, invoking `on_token`
@@ -558,14 +678,6 @@ fn embed_lookup(table: &Tensor, ids: &[usize], hidden_size: usize) -> Result<Ten
 fn linear_no_bias(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     let wt = weight.transpose(0, 1)?;
     x.matmul(&wt)
-}
-
-fn linear_opt_bias(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
-    let out = linear_no_bias(x, weight)?;
-    match bias {
-        Some(b) => out.add(b),
-        None => Ok(out),
-    }
 }
 
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {

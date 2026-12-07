@@ -18,6 +18,7 @@
 
 pub mod batcher;
 pub mod continuous;
+pub mod engine;
 pub mod http;
 pub mod server;
 
@@ -26,5 +27,6 @@ pub use continuous::{
     ActiveSequence, ContinuousBatchConfig, ContinuousBatchStats, ContinuousBatcher,
     PagedLlmGenerator, SequenceRequest, StepGenerator, TokenStepOutput,
 };
+pub use engine::{PagedEngineConfig, PagedEngineTelemetry, PagedLlmEngine, TokenStream};
 pub use http::{HttpRequest, HttpResponse};
 pub use server::{InferenceServer, ServerConfig, ServerHandle, ServerMetrics};

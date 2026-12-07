@@ -7,6 +7,7 @@ license.workspace = true
 description = "Zero-dependency reproducible benchmark suite for the independent AI engine."
 
 [dependencies]
+as-llm = { path = "../as-llm" }
 as-tensor = { path = "../as-tensor" }
 
 [lints]

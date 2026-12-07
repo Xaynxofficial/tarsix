@@ -475,3 +475,49 @@ fn automatic_prefix_caching_reuses_blocks_and_evicts_lru() {
     assert_eq!(cache.stats().used_blocks, 2);
     assert_eq!(cache.stats().cached_prefix_blocks, 0);
 }
+
+#[test]
+fn q4_quantized_llm_with_f16_paged_kv_compresses_and_matches_q4_forward() {
+    let mut model = LlmModel::new(
+        LlmConfig {
+            vocab_size: 32,
+            hidden_size: 64, // multiple of Q4_BLOCK_SIZE (32) -> exercises fused Q4 fast path
+            num_layers: 2,
+            num_heads: 4,
+            num_kv_heads: 2,
+            intermediate_size: 128,
+            max_seq_len: 32,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+        },
+        101,
+    )
+    .unwrap();
+
+    let dense_bytes = model.weight_bytes();
+    assert!(!model.is_quantized_q4());
+    model.quantize_q4().unwrap();
+    assert!(model.is_quantized_q4());
+    let q4_bytes = model.weight_bytes();
+    assert!(
+        q4_bytes * 4 < dense_bytes,
+        "expected >4x overall compression, got {dense_bytes} -> {q4_bytes}"
+    );
+
+    let tokens = [2usize, 8, 15, 4, 11, 6];
+    let full_q4 = model.forward(&tokens, None).unwrap().to_f32_vec().unwrap();
+
+    let mut f16_cache = model.new_paged_kv_cache_f16(4, 6).unwrap();
+    f16_cache.allocate_sequence(1).unwrap();
+    model.forward_paged(&tokens[..5], 1, &mut f16_cache).unwrap();
+    let step5_q4_f16 = model
+        .forward_paged(&[tokens[5]], 1, &mut f16_cache)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+
+    let vocab = 32;
+    for (a, b) in step5_q4_f16.iter().zip(full_q4[5 * vocab..6 * vocab].iter()) {
+        assert!((a - b).abs() < 5e-3, "Q4+F16 paged mismatch: {a} vs {b}");
+    }
+}
