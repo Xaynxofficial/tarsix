@@ -11,6 +11,8 @@ as-core = { path = "../as-core" }
 as-tensor = { path = "../as-tensor" }
 as-graph = { path = "../as-graph" }
 as-io = { path = "../as-io" }
+as-llm = { path = "../as-llm" }
+as-nn = { path = "../as-nn" }
 as-runtime = { path = "../as-runtime" }
 
 [dev-dependencies]

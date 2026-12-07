@@ -6,6 +6,7 @@ use as_nn::{Rng, xavier_uniform};
 use as_tensor::Tensor;
 
 use crate::kv_cache::KvCache;
+use crate::paged_kv::{PagedKvCache, PagedKvConfig};
 use crate::rope::RoPECache;
 use crate::sampler::{SamplingConfig, sample_next_token};
 
@@ -232,6 +233,168 @@ impl LlmModel {
             head_dim,
             self.config.max_seq_len,
         )
+    }
+
+    /// Allocates a fresh FP32 [`PagedKvCache`] block pool sized for this model.
+    pub fn new_paged_kv_cache(
+        &self,
+        block_size: usize,
+        num_blocks: usize,
+    ) -> Result<PagedKvCache> {
+        let head_dim = self.config.hidden_size / self.config.num_heads;
+        PagedKvCache::new(PagedKvConfig {
+            num_layers: self.config.num_layers,
+            num_kv_heads: self.config.num_kv_heads,
+            head_dim,
+            block_size,
+            num_blocks,
+        })
+    }
+
+    /// Allocates a fresh IEEE-754 FP16 [`PagedKvCache`] block pool (2x lower KV memory footprint).
+    pub fn new_paged_kv_cache_f16(
+        &self,
+        block_size: usize,
+        num_blocks: usize,
+    ) -> Result<PagedKvCache> {
+        let head_dim = self.config.hidden_size / self.config.num_heads;
+        PagedKvCache::new_f16(PagedKvConfig {
+            num_layers: self.config.num_layers,
+            num_kv_heads: self.config.num_kv_heads,
+            head_dim,
+            block_size,
+            num_blocks,
+        })
+    }
+
+    /// Runs a forward pass over `token_ids` for sequence `seq_id` backed by [`PagedKvCache`].
+    ///
+    /// Supports both multi-token prefill (with automatic causal ordering as each token is
+    /// appended before attending) and 1-token incremental decode, using native GQA
+    /// single-pass Online Softmax PagedAttention without KV head expansion.
+    pub fn forward_paged(
+        &self,
+        token_ids: &[usize],
+        seq_id: u64,
+        paged_cache: &mut PagedKvCache,
+    ) -> Result<Tensor> {
+        let seq_len = token_ids.len();
+        if seq_len == 0 {
+            return Err(Error::InvalidArgument {
+                context: "LlmModel::forward_paged",
+                reason: "token_ids cannot be empty".to_owned(),
+            });
+        }
+        let head_dim = self.config.hidden_size / self.config.num_heads;
+        let cache_cfg = paged_cache.config();
+        if cache_cfg.num_layers != self.config.num_layers
+            || cache_cfg.num_kv_heads != self.config.num_kv_heads
+            || cache_cfg.head_dim != head_dim
+        {
+            return Err(Error::InvalidArgument {
+                context: "LlmModel::forward_paged",
+                reason: "PagedKvCache configuration does not match LlmModel dimensions".to_owned(),
+            });
+        }
+
+        let pos_offset = paged_cache.seq_len(seq_id, 0)?;
+        let end_pos = pos_offset
+            .checked_add(seq_len)
+            .ok_or(Error::ArithmeticOverflow {
+                context: "LlmModel::forward_paged seq_len",
+            })?;
+        if end_pos > self.config.max_seq_len {
+            return Err(Error::InvalidArgument {
+                context: "LlmModel::forward_paged",
+                reason: format!(
+                    "sequence length {end_pos} exceeds model max_seq_len {}",
+                    self.config.max_seq_len
+                ),
+            });
+        }
+
+        let mut h = embed_lookup(&self.token_embeddings, token_ids, self.config.hidden_size)?;
+        let kv_dim = self.config.num_kv_heads * head_dim;
+        let group_size = self.config.num_heads / self.config.num_kv_heads;
+        let group_stride = group_size * head_dim;
+        let mut attn_buf = vec![0.0f32; seq_len * self.config.hidden_size];
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            // 1. Pre-Attention RMSNorm
+            let normed = rms_norm(&h, &layer.attn_norm, self.config.rms_norm_eps)?;
+
+            // 2. Q, K, V projections
+            let q = linear_opt_bias(&normed, &layer.w_q, layer.b_q.as_ref())?
+                .reshape(vec![1, seq_len, self.config.num_heads, head_dim])?
+                .transpose(1, 2)?; // [1, H, T, Hd]
+            let k = linear_opt_bias(&normed, &layer.w_k, layer.b_k.as_ref())?
+                .reshape(vec![1, seq_len, self.config.num_kv_heads, head_dim])?
+                .transpose(1, 2)?; // [1, H_kv, T, Hd]
+            let v = linear_opt_bias(&normed, &layer.w_v, layer.b_v.as_ref())?
+                .reshape(vec![1, seq_len, self.config.num_kv_heads, head_dim])?
+                .transpose(1, 2)?;
+
+            // 3. Apply RoPE at pos_offset and lay out as [T, H, Hd] / [T, H_kv * Hd]
+            let q_rot = self.rope.apply(&q, pos_offset)?.transpose(1, 2)?.to_f32_vec()?;
+            let k_rot = self.rope.apply(&k, pos_offset)?.transpose(1, 2)?.to_f32_vec()?;
+            let v_flat = v.transpose(1, 2)?.to_f32_vec()?;
+
+            // 4. Append each token into PagedKvCache and run native GQA PagedAttention
+            //    (appending token t before attending enforces exact causal masking).
+            for t in 0..seq_len {
+                let kv_off = t * kv_dim;
+                let k_t = k_rot
+                    .get(kv_off..kv_off + kv_dim)
+                    .ok_or(Error::InternalInvariant {
+                        message: "forward_paged k_t slice bounds",
+                    })?;
+                let v_t = v_flat
+                    .get(kv_off..kv_off + kv_dim)
+                    .ok_or(Error::InternalInvariant {
+                        message: "forward_paged v_t slice bounds",
+                    })?;
+                paged_cache.append_token_kv(seq_id, layer_idx, k_t, v_t)?;
+
+                let q_tok_off = t * self.config.hidden_size;
+                for kv_h in 0..self.config.num_kv_heads {
+                    let grp_start = q_tok_off + kv_h * group_stride;
+                    let grp_end = grp_start + group_stride;
+                    let q_group =
+                        q_rot
+                            .get(grp_start..grp_end)
+                            .ok_or(Error::InternalInvariant {
+                                message: "forward_paged q_group slice bounds",
+                            })?;
+                    let out_group =
+                        attn_buf
+                            .get_mut(grp_start..grp_end)
+                            .ok_or(Error::InternalInvariant {
+                                message: "forward_paged out_group slice bounds",
+                            })?;
+                    paged_cache.paged_attention_gqa_into(
+                        seq_id,
+                        layer_idx,
+                        kv_h,
+                        q_group,
+                        out_group,
+                    )?;
+                }
+            }
+
+            let attn_out = Tensor::from_f32(&attn_buf, vec![1, seq_len, self.config.hidden_size])?;
+            let proj = linear_no_bias(&attn_out, &layer.w_o)?;
+            h = h.add(&proj)?;
+
+            // 5. Pre-FFN RMSNorm + SwiGLU FFN
+            let normed2 = rms_norm(&h, &layer.ffn_norm, self.config.rms_norm_eps)?;
+            let gate = silu_tensor(&linear_no_bias(&normed2, &layer.w_gate)?)?;
+            let up = linear_no_bias(&normed2, &layer.w_up)?;
+            let ffn = linear_no_bias(&gate.mul(&up)?, &layer.w_down)?;
+            h = h.add(&ffn)?;
+        }
+
+        let final_h = rms_norm(&h, &self.final_norm, self.config.rms_norm_eps)?;
+        linear_no_bias(&final_h, &self.lm_head)
     }
 
     /// Runs a forward pass over `token_ids` (batch size 1, length `seq_len`),

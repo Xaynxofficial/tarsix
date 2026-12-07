@@ -186,6 +186,8 @@ dependencies = [
  "as-core",
  "as-graph",
  "as-io",
+ "as-llm",
+ "as-nn",
  "as-runtime",
  "as-tensor",
 ]
