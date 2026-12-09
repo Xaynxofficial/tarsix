@@ -9,6 +9,7 @@ description = "Optimization algorithms (SGD, Adam, AdamW), learning-rate schedul
 [dependencies]
 as-core = { path = "../as-core" }
 as-tensor = { path = "../as-tensor" }
+as-autograd = { path = "../as-autograd" }
 as-nn = { path = "../as-nn" }
 
 [lints]

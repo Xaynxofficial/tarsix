@@ -11,3 +11,9 @@ as-core = { path = "../as-core" }
 as-backend = { path = "../as-backend" }
 as-cpu = { path = "../as-cpu" }
 as-accel = { path = "../as-accel" }
+
+[dev-dependencies]
+as-autograd = { path = "../as-autograd" }
+as-nn = { path = "../as-nn" }
+as-optim = { path = "../as-optim" }
+as-tensor = { path = "../as-tensor" }

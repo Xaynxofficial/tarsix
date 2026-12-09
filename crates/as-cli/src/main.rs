@@ -6,6 +6,8 @@
 //! - `demo-llm [prompt]`: tiny RoPE + KV-Cache + SwiGLU LLM streaming demo
 //! - `inspect-safetensors <path>`: safe inspection of untrusted `.safetensors` files
 
+mod legal_lm;
+
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -29,12 +31,12 @@ use as_tensor::Tensor;
 use as_train::{
     DataLoader, Dataset, EpochMetrics, InMemoryDataset, MetricsTracker, Sample,
     classification_accuracy, format_csv_dataset, generate_synthetic_classification_dataset,
-    inspect_checkpoint_shapes, load_checkpoint, parse_csv_dataset, render_training_svg,
+    inspect_checkpoint_shapes, load_checkpoint, parse_csv_dataset, render_training_png,
     save_checkpoint, train_val_split,
 };
 use as_vision::{
     BBox, ImageBuffer, LabeledBox, ObjectDetector, decode_detections, detection_loss,
-    encode_yolo_targets, render_detections_svg, resize_bilinear, to_normalized_chw_tensor,
+    encode_yolo_targets, render_detections_png, resize_bilinear, to_normalized_chw_tensor,
 };
 
 fn main() -> ExitCode {
@@ -58,8 +60,44 @@ fn run() -> Result<()> {
             let prompt = args.get(2).map_or("Hello AI", String::as_str);
             cmd_demo_llm(prompt)
         }
+        "train-legal" => {
+            let corpus_path = args.get(2).ok_or_else(|| Error::InvalidArgument {
+                context: "as-cli train-legal",
+                reason: "usage: as-cli train-legal <corpus.txt> <out.asck> [epochs]".to_owned(),
+            })?;
+            let out_path = args.get(3).ok_or_else(|| Error::InvalidArgument {
+                context: "as-cli train-legal",
+                reason: "usage: as-cli train-legal <corpus.txt> <out.asck> [epochs]".to_owned(),
+            })?;
+            let epochs: usize = args
+                .get(4)
+                .map_or(Ok(25), |s| s.parse())
+                .map_err(|_| Error::InvalidArgument {
+                    context: "as-cli train-legal",
+                    reason: "epochs must be a positive integer".to_owned(),
+                })?;
+            legal_lm::cmd_train_legal(corpus_path, out_path, epochs)
+        }
+        "ask-legal" => {
+            let ckpt_path = args.get(2).ok_or_else(|| Error::InvalidArgument {
+                context: "as-cli ask-legal",
+                reason: "usage: as-cli ask-legal <model.asck> <question> [max_tokens]".to_owned(),
+            })?;
+            let question = args.get(3).ok_or_else(|| Error::InvalidArgument {
+                context: "as-cli ask-legal",
+                reason: "usage: as-cli ask-legal <model.asck> <question> [max_tokens]".to_owned(),
+            })?;
+            let max_tokens: usize = args
+                .get(4)
+                .map_or(Ok(64), |s| s.parse())
+                .map_err(|_| Error::InvalidArgument {
+                    context: "as-cli ask-legal",
+                    reason: "max_tokens must be a positive integer".to_owned(),
+                })?;
+            legal_lm::cmd_ask_legal(ckpt_path, question, max_tokens)
+        }
         "demo-chat" => {
-            let prompt = args.get(2).map_or("S: merhaba\nC:", String::as_str);
+            let prompt = args.get(2).map_or("Q: hello\nA:", String::as_str);
             cmd_demo_chat(prompt)
         }
         "run-llm" => {
@@ -434,19 +472,19 @@ fn cmd_train_csv(csv_path: &str, out_path: &str, epochs: usize, hidden: usize) -
         reason: format!("failed to write checkpoint `{out_path}`: {e}"),
     })?;
 
-    let svg_path = if let Some(stem) = out_path.strip_suffix(".asck") {
-        format!("{stem}.svg")
+    let png_path = if let Some(stem) = out_path.strip_suffix(".asck") {
+        format!("{stem}.png")
     } else {
-        format!("{out_path}.svg")
+        format!("{out_path}.png")
     };
-    let svg = render_training_svg(&format!("Training Report ({csv_path})"), tracker.history())?;
-    fs::write(&svg_path, svg).map_err(|e| Error::InvalidArgument {
+    let png = render_training_png(&format!("Training Report ({csv_path})"), tracker.history())?;
+    fs::write(&png_path, png).map_err(|e| Error::InvalidArgument {
         context: "train",
-        reason: format!("failed to write SVG report `{svg_path}`: {e}"),
+        reason: format!("failed to write PNG report `{png_path}`: {e}"),
     })?;
 
     println!(
-        "Saved verified ASCK checkpoint `{out_path}` ({} bytes) & chart `{svg_path}`.",
+        "Saved verified ASCK checkpoint `{out_path}` ({} bytes) & chart `{png_path}`.",
         ckpt_bytes.len()
     );
     Ok(())
@@ -528,10 +566,10 @@ fn cmd_predict(ckpt_path: &str, input_csv: &str) -> Result<()> {
 /// then autoregressively generates a reply to `prompt`.
 fn cmd_demo_chat(prompt: &str) -> Result<()> {
     let corpus = [
-        "S: merhaba\nC: merhaba! ben tarsix, rust ile yazilmis yapay zeka motoruyum.\n",
-        "S: adin ne\nC: adim tarsix. sifirdan gelistirilmis guvenli bir ai cekirdegiyim.\n",
-        "S: ne ise yararsin\nC: tensor, autograd, egitim ve llm cikarimi yaparim.\n",
-        "S: nasilsin\nC: harikayim! tum testlerim yesil ve calismaya hazirim.\n",
+        "Q: hello\nA: hello! i am tarsix, an ai engine written in rust.\n",
+        "Q: what is your name\nA: my name is tarsix, a safe ai core built from scratch.\n",
+        "Q: what can you do\nA: i run tensors, autograd, training, and llm inference.\n",
+        "Q: how are you\nA: i am great! all my tests are green and ready to run.\n",
     ];
 
     // Build deterministic character vocabulary
@@ -566,7 +604,7 @@ fn cmd_demo_chat(prompt: &str) -> Result<()> {
         .collect();
 
     println!(
-        "Sifirdan Causal Transformer Dil Modeli egitiliyor (vocab={vocab_size}, dim={embed_dim}, pos_emb, 120 adim)..."
+        "Training Causal Transformer LM from scratch (vocab={vocab_size}, dim={embed_dim}, pos_emb, 120 steps)..."
     );
 
     let steps = 120usize;
@@ -614,7 +652,7 @@ fn cmd_demo_chat(prompt: &str) -> Result<()> {
 
         if step == 0 || step == 59 || step == steps - 1 {
             println!(
-                "  adim {:>3}/{steps} | loss = {:.4}",
+                "  step {:>3}/{steps} | loss = {:.4}",
                 step + 1,
                 step_loss / (seqs.len() as f64)
             );
@@ -657,7 +695,7 @@ fn cmd_demo_chat(prompt: &str) -> Result<()> {
         reply.push(ch);
     }
 
-    println!("\nGirdi : {}", prompt.replace('\n', " | "));
+    println!("\nPrompt: {}", prompt.replace('\n', " | "));
     println!("Tarsix:{reply}");
     Ok(())
 }
@@ -867,18 +905,18 @@ fn cmd_train_yolo(out_path: &str, steps: usize) -> Result<()> {
         reason: format!("failed to write `{out_path}`: {e}"),
     })?;
 
-    let svg_path = if let Some(stem) = out_path.strip_suffix(".asck") {
-        format!("{stem}.svg")
+    let png_path = if let Some(stem) = out_path.strip_suffix(".asck") {
+        format!("{stem}.png")
     } else {
-        format!("{out_path}.svg")
+        format!("{out_path}.png")
     };
-    let svg = render_training_svg("YOLO ObjectDetector Training", tracker.history())?;
-    fs::write(&svg_path, svg).map_err(|e| Error::InvalidArgument {
+    let png = render_training_png("YOLO ObjectDetector Training", tracker.history())?;
+    fs::write(&png_path, png).map_err(|e| Error::InvalidArgument {
         context: "train-yolo",
-        reason: format!("failed to write `{svg_path}`: {e}"),
+        reason: format!("failed to write `{png_path}`: {e}"),
     })?;
     println!(
-        "Saved YOLO model `{out_path}` ({} bytes), chart `{svg_path}`, sample image `{sample_ppm}`.",
+        "Saved YOLO model `{out_path}` ({} bytes), chart `{png_path}`, sample image `{sample_ppm}`.",
         ckpt_bytes.len()
     );
     Ok(())
@@ -932,17 +970,17 @@ fn cmd_detect_yolo(ckpt_path: &str, img_path: &str) -> Result<()> {
         );
     }
 
-    let out_svg = if let Some(stem) = img_path.strip_suffix(".ppm") {
-        format!("{stem}_detected.svg")
+    let out_png = if let Some(stem) = img_path.strip_suffix(".ppm") {
+        format!("{stem}_detected.png")
     } else {
-        format!("{img_path}_detected.svg")
+        format!("{img_path}_detected.png")
     };
-    let svg = render_detections_svg(&resized, &detections);
-    fs::write(&out_svg, svg).map_err(|e| Error::InvalidArgument {
+    let png = render_detections_png(&resized, &detections)?;
+    fs::write(&out_png, png).map_err(|e| Error::InvalidArgument {
         context: "detect-yolo",
-        reason: format!("failed to write `{out_svg}`: {e}"),
+        reason: format!("failed to write `{out_png}`: {e}"),
     })?;
-    println!("Saved visual detection overlay `{out_svg}`.");
+    println!("Saved visual detection overlay `{out_png}`.");
     Ok(())
 }
 

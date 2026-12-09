@@ -11,4 +11,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 as-core = { path = "../as-core" }
+as-llm = { path = "../as-llm" }
 as-tensor = { path = "../as-tensor" }

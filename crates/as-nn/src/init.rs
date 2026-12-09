@@ -3,7 +3,7 @@
 use core::f64::consts::PI;
 
 use as_core::{DType, Result};
-use as_tensor::Tensor;
+use as_tensor::{Backend, CpuBackend, Tensor};
 
 /// Deterministic 256-bit PRNG (Xoshiro256++ seeded via SplitMix64).
 ///
@@ -91,7 +91,7 @@ impl Rng {
     }
 }
 
-/// Xavier / Glorot uniform initialization: `U(-limit, limit)` where `limit = sqrt(6 / (fan_in + fan_out))`.
+/// Xavier / Glorot uniform initialization on `CpuBackend`: `U(-limit, limit)` where `limit = sqrt(6 / (fan_in + fan_out))`.
 pub fn xavier_uniform(
     shape: Vec<usize>,
     fan_in: usize,
@@ -99,14 +99,33 @@ pub fn xavier_uniform(
     dtype: DType,
     rng: &mut Rng,
 ) -> Result<Tensor> {
+    xavier_uniform_on(shape, fan_in, fan_out, dtype, rng, CpuBackend::new())
+}
+
+/// Xavier / Glorot uniform initialization on any [`Backend`].
+pub fn xavier_uniform_on<B: Backend>(
+    shape: Vec<usize>,
+    fan_in: usize,
+    fan_out: usize,
+    dtype: DType,
+    rng: &mut Rng,
+    backend: B,
+) -> Result<Tensor<B>> {
     let numel: usize = shape.iter().copied().product();
     let denom = (fan_in + fan_out).max(1) as f64;
     let limit = (6.0 / denom).sqrt();
+    if dtype == DType::F32 {
+        let mut vals = Vec::with_capacity(numel);
+        for _ in 0..numel {
+            vals.push(rng.uniform(-limit, limit) as f32);
+        }
+        return Tensor::from_f32_on(&vals, shape, backend);
+    }
     let mut vals = Vec::with_capacity(numel);
     for _ in 0..numel {
         vals.push(rng.uniform(-limit, limit));
     }
-    let t = Tensor::from_f64(&vals, shape)?;
+    let t = Tensor::from_f64_on(&vals, shape, backend)?;
     if dtype == DType::F64 {
         Ok(t)
     } else {
@@ -114,20 +133,38 @@ pub fn xavier_uniform(
     }
 }
 
-/// Kaiming / He normal initialization: `N(0, sqrt(2 / fan_in))`.
+/// Kaiming / He normal initialization on `CpuBackend`: `N(0, sqrt(2 / fan_in))`.
 pub fn kaiming_normal(
     shape: Vec<usize>,
     fan_in: usize,
     dtype: DType,
     rng: &mut Rng,
 ) -> Result<Tensor> {
+    kaiming_normal_on(shape, fan_in, dtype, rng, CpuBackend::new())
+}
+
+/// Kaiming / He normal initialization on any [`Backend`].
+pub fn kaiming_normal_on<B: Backend>(
+    shape: Vec<usize>,
+    fan_in: usize,
+    dtype: DType,
+    rng: &mut Rng,
+    backend: B,
+) -> Result<Tensor<B>> {
     let numel: usize = shape.iter().copied().product();
     let std = (2.0 / (fan_in.max(1) as f64)).sqrt();
+    if dtype == DType::F32 {
+        let mut vals = Vec::with_capacity(numel);
+        for _ in 0..numel {
+            vals.push(rng.normal(0.0, std) as f32);
+        }
+        return Tensor::from_f32_on(&vals, shape, backend);
+    }
     let mut vals = Vec::with_capacity(numel);
     for _ in 0..numel {
         vals.push(rng.normal(0.0, std));
     }
-    let t = Tensor::from_f64(&vals, shape)?;
+    let t = Tensor::from_f64_on(&vals, shape, backend)?;
     if dtype == DType::F64 {
         Ok(t)
     } else {

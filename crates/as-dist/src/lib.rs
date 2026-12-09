@@ -19,12 +19,19 @@
 
 pub mod comm;
 pub mod ddp;
+pub mod fsdp;
 pub mod local;
+pub mod pipeline;
 pub mod tcp;
 pub mod tp;
 
 pub use comm::{AllReduceOp, Communicator, RingTransport};
 pub use ddp::DistributedDataParallel;
+pub use fsdp::{ShardSpec, ShardingStrategy, ZeroOptimizer};
 pub use local::{LocalCluster, LocalCommunicator};
+pub use pipeline::{
+    PipelineAction, PipelineStage, build_1f1b_schedule, partition_layers,
+    peak_inflight_activations, pipeline_bubble_fraction, run_pipeline_step,
+};
 pub use tcp::{DEFAULT_MAX_FRAME_BYTES, TcpCommunicator};
 pub use tp::{ColumnParallelLinear, RowParallelLinear, TensorParallelMlp};

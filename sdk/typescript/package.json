@@ -1,7 +1,7 @@
 {
   "name": "tarsix",
-  "version": "0.1.0",
-  "description": "Zero-dependency, memory-safe Rust + WebAssembly AI Tensor Engine for Node.js and Browsers.",
+  "version": "0.2.0",
+  "description": "Zero-dependency, memory-safe Rust + WebAssembly AI Tensor, Neural & 4-Bit Quantization Engine for Node.js and Browsers.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -31,6 +31,11 @@
     "rust",
     "matmul",
     "deep-learning",
+    "llm",
+    "quantization",
+    "q4",
+    "softmax",
+    "rmsnorm",
     "zero-dependency"
   ],
   "scripts": {
@@ -41,7 +46,7 @@
   "homepage": "https://github.com/Xaynxofficial/tarsix",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Xaynxofficial/tarsix.git",
+    "url": "git+https://github.com/Xaynxofficial/tarsix.git",
     "directory": "sdk/typescript"
   },
   "bugs": {

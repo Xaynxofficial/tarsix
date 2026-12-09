@@ -1,5 +1,6 @@
 //! Central finite-difference numerical gradient validation (`gradcheck`).
 
+use as_backend::Backend;
 use as_core::{DType, Error, Result};
 use as_tensor::Tensor;
 
@@ -16,9 +17,10 @@ pub struct GradCheckReport {
 
 /// Computes the numerical gradient of scalar-valued function `f` at `input` (in `F64`)
 /// using central finite differences: `(f(x + eps) - f(x - eps)) / (2 * eps)`.
-pub fn numerical_gradient<F>(input: &Tensor, eps: f64, f: F) -> Result<Tensor>
+pub fn numerical_gradient<B, F>(input: &Tensor<B>, eps: f64, f: F) -> Result<Tensor<B>>
 where
-    F: Fn(&Tensor) -> Result<f64>,
+    B: Backend,
+    F: Fn(&Tensor<B>) -> Result<f64>,
 {
     if input.dtype() != DType::F64 {
         return Err(Error::DTypeMismatch {
@@ -33,6 +35,7 @@ where
         });
     }
 
+    let backend = input.backend().clone();
     let base = input.to_f64_vec()?;
     let mut grad = vec![0.0f64; base.len()];
     let mut perturbed = base.clone();
@@ -43,13 +46,13 @@ where
         if let Some(slot) = perturbed.get_mut(i) {
             *slot = orig + eps;
         }
-        let t_plus = Tensor::from_f64(&perturbed, input.dims().to_vec())?;
+        let t_plus = Tensor::from_f64_on(&perturbed, input.dims().to_vec(), backend.clone())?;
         let f_plus = f(&t_plus)?;
 
         if let Some(slot) = perturbed.get_mut(i) {
             *slot = orig - eps;
         }
-        let t_minus = Tensor::from_f64(&perturbed, input.dims().to_vec())?;
+        let t_minus = Tensor::from_f64_on(&perturbed, input.dims().to_vec(), backend.clone())?;
         let f_minus = f(&t_minus)?;
 
         if let Some(slot) = perturbed.get_mut(i) {
@@ -60,13 +63,14 @@ where
         }
     }
 
-    Tensor::from_f64(&grad, input.dims().to_vec())
+    Tensor::from_f64_on(&grad, input.dims().to_vec(), backend)
 }
 
-/// Compares an analytical gradient against a numerical gradient within `(atol, rtol)`.
-pub fn verify_gradients(
-    analytical: &Tensor,
-    numerical: &Tensor,
+/// Compares an analytical gradient against a numerical gradient within `(atol, rtol)`,
+/// supporting cross-backend comparison (e.g., GPU analytical vs. CPU numerical).
+pub fn verify_gradients<B1: Backend, B2: Backend>(
+    analytical: &Tensor<B1>,
+    numerical: &Tensor<B2>,
     atol: f64,
     rtol: f64,
 ) -> Result<GradCheckReport> {

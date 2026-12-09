@@ -1,4 +1,4 @@
-import { Tensor } from "./tensor.js";
+import { Q4Linear, Tensor } from "./tensor.js";
 import { WasmEngineBridge } from "./wasm_bridge.js";
 
 /**
@@ -21,4 +21,4 @@ export async function createEngine(customWasmBytes) {
   return WasmEngineBridge.instantiate(await resp.arrayBuffer());
 }
 
-export { Tensor, WasmEngineBridge };
+export { Q4Linear, Tensor, WasmEngineBridge };

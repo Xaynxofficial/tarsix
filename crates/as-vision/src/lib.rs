@@ -17,6 +17,7 @@
 
 pub mod cnn;
 pub mod detect;
+pub mod png;
 pub mod preprocess;
 pub mod vit;
 
@@ -25,6 +26,7 @@ pub use detect::{
     BBox, Detection, LabeledBox, ObjectDetector, decode_detections, detection_loss,
     encode_yolo_targets, iou, nms, render_detections_svg,
 };
+pub use png::{encode_rgb_png, render_detections_png};
 pub use preprocess::{
     IMAGENET_MEAN, IMAGENET_STD, ImageBuffer, MAX_IMAGE_DIM, resize_bilinear, stack_batch,
     to_normalized_chw_tensor,

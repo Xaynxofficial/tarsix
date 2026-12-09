@@ -1,0 +1,179 @@
+Q: What are the essential elements of a valid contract?
+A: A valid contract requires an offer, unequivocal acceptance, lawful consideration, mutual intent to create legal relations, legal capacity of the parties, and a lawful object.
+
+Q: What is consideration in contract law?
+A: Consideration is the bargained-for exchange of legal value between contracting parties, consisting of a benefit to the promisor or a legal detriment to the promisee.
+
+Q: What is a material breach of contract?
+A: A material breach is a substantial failure to perform a core contractual obligation that defeats the primary purpose of the agreement and entitles the non-breaching party to terminate and seek damages.
+
+Q: What is a force majeure clause?
+A: A force majeure clause allocates risk by suspending or excusing contractual performance when extraordinary, unforeseeable events beyond a party's reasonable control prevent fulfillment.
+
+Q: What is specific performance?
+A: Specific performance is an equitable remedy ordering a breaching party to fulfill its exact contractual promise when monetary damages are inadequate, commonly used in unique real property sales.
+
+Q: What are liquidated damages?
+A: Liquidated damages are a pre-agreed monetary sum fixed in a contract as a reasonable forecast of actual loss upon breach; courts strike them down if they operate as an unlawful penalty.
+
+Q: What is the parol evidence rule?
+A: The parol evidence rule bars the admission of prior or contemporaneous oral or written statements to contradict or vary the terms of a fully integrated final written contract.
+
+Q: What is an indemnification clause?
+A: An indemnification clause obligates one party to compensate and hold harmless another party against specified third-party claims, losses, liabilities, and legal defense costs.
+
+Q: What is a non-disclosure agreement?
+A: A non-disclosure agreement is a legally binding contract establishing confidentiality obligations that prohibit recipients from disclosing or misusing proprietary information.
+
+Q: What is promissory estoppel?
+A: Promissory estoppel enforces a clear promise without consideration when the promisee reasonably and foreseeably relies on it to their substantial detriment and injustice can only be avoided by enforcement.
+
+Q: What are the elements of negligence in tort law?
+A: Negligence requires proving four elements: a legal duty of care owed to the plaintiff, a breach of that standard of care, actual and proximate causation, and legally cognizable damages.
+
+Q: What is strict liability?
+A: Strict liability imposes legal responsibility for harm without requiring proof of fault, negligence, or intent, typically applied to abnormally dangerous activities and defective products.
+
+Q: What is vicarious liability?
+A: Vicarious liability holds a principal or employer legally responsible for torts committed by an agent or employee acting within the scope of employment under the doctrine of respondeat superior.
+
+Q: What is defamation?
+A: Defamation is the publication of a false statement of fact to a third party that harms a person's or organization's reputation, divided into written libel and spoken slander.
+
+Q: What is proximate cause?
+A: Proximate cause limits tort liability to harms that are a reasonably foreseeable consequence of the defendant's negligent conduct rather than remote or superseding events.
+
+Q: What is comparative negligence?
+A: Comparative negligence apportions damages between plaintiff and defendant according to each party's percentage of fault, reducing the plaintiff's recovery proportionally.
+
+Q: What is mens rea in criminal law?
+A: Mens rea refers to the culpable mental state required to establish criminal liability, ranging from purposeful intent and knowledge to recklessness and criminal negligence.
+
+Q: What is actus reus?
+A: Actus reus is the voluntary physical act, unlawful conduct, or failure to perform a legal duty that constitutes the objective physical element of a criminal offense.
+
+Q: What is the presumption of innocence?
+A: The presumption of innocence is a fundamental legal principle requiring the prosecution to prove every element of a criminal charge beyond a reasonable doubt while the accused bears no burden to prove innocence.
+
+Q: What is double jeopardy?
+A: Double jeopardy is a constitutional protection prohibiting the state from prosecuting or punishing a person twice for the same criminal offense after an acquittal or conviction.
+
+Q: What is habeas corpus?
+A: Habeas corpus is a judicial writ requiring authorities to bring a detained person before a court to determine whether their detention is lawful under constitutional and statutory standards.
+
+Q: What is the exclusionary rule?
+A: The exclusionary rule bars the prosecution from introducing evidence obtained in violation of a defendant's constitutional rights, such as unlawful searches or coerced confessions.
+
+Q: What is due process of law?
+A: Due process guarantees fair legal procedures, notice, and an impartial hearing before the government may deprive any person of life, liberty, or property.
+
+Q: What is judicial review?
+A: Judicial review is the constitutional authority of courts to examine legislative statutes and executive actions and invalidate those that conflict with the constitution.
+
+Q: What is separation of powers?
+A: Separation of powers divides governmental authority among legislative, executive, and judicial branches with checks and balances to prevent the concentration of arbitrary power.
+
+Q: What is fiduciary duty in corporate law?
+A: A fiduciary duty legally obligates corporate directors and officers to act in utmost good faith, loyalty, and care solely in the best interests of the corporation and its shareholders.
+
+Q: What is the business judgment rule?
+A: The business judgment rule creates a rebuttable presumption that corporate directors acted on an informed basis, in good faith, and in the honest belief that their decision served the company's best interests.
+
+Q: What is piercing the corporate veil?
+A: Piercing the corporate veil is an equitable doctrine allowing courts to disregard limited liability and hold shareholders personally liable when the corporation is used as an alter ego to commit fraud or injustice.
+
+Q: What is limited liability?
+A: Limited liability is a corporate law principle insulating shareholders from personal financial responsibility for company debts beyond the amount of their capital investment.
+
+Q: What is a merger and acquisition due diligence review?
+A: Legal due diligence is a systematic investigation of a target company's contracts, litigation, intellectual property, regulatory compliance, and liabilities prior to closing a merger or acquisition.
+
+Q: What does copyright protect?
+A: Copyright protects original works of authorship fixed in a tangible medium of expression, granting exclusive rights to reproduce, distribute, adapt, and publicly display the work, but not underlying ideas.
+
+Q: What is a patent?
+A: A patent is a territorial government grant giving an inventor the exclusive right to exclude others from making, using, or selling a novel, non-obvious, and industrially useful invention for a limited term.
+
+Q: What is a trademark?
+A: A trademark is a distinctive sign, word, logo, or symbol used in commerce to identify the source of goods or services and distinguish them from competitors.
+
+Q: What is a trade secret?
+A: A trade secret is confidential business or technical information that derives independent economic value from not being generally known and is subject to reasonable efforts to maintain secrecy.
+
+Q: What is fair use in copyright law?
+A: Fair use is a legal defense permitting limited unlicensed use of copyrighted material for criticism, commentary, news reporting, scholarship, or transformative purposes weighed under statutory factors.
+
+Q: What is jurisdiction in civil procedure?
+A: Jurisdiction is the legal authority of a court to adjudicate a dispute and bind the parties, requiring both subject-matter jurisdiction over the claim and personal jurisdiction over the defendant.
+
+Q: What is res judicata?
+A: Res judicata, or claim preclusion, bars parties from relitigating the same cause of action once a competent court has rendered a final judgment on the merits.
+
+Q: What is a statute of limitations?
+A: A statute of limitations sets the maximum statutory time period within which a plaintiff or prosecutor must initiate legal proceedings after a claim accrues or an offense occurs.
+
+Q: What is the burden of proof in civil cases?
+A: In most civil litigation, the plaintiff bears the burden of proving each element of a claim by a preponderance of the evidence, meaning the claim is more likely true than not.
+
+Q: What is hearsay evidence?
+A: Hearsay is an out-of-court statement offered in evidence to prove the truth of the matter asserted, which is generally inadmissible unless it falls within a recognized legal exception.
+
+Q: What is attorney-client privilege?
+A: Attorney-client privilege protects confidential communications between a lawyer and client made for the primary purpose of seeking or rendering legal advice from compelled disclosure.
+
+Q: What is summary judgment?
+A: Summary judgment is a pretrial ruling entered without a full trial when there is no genuine dispute as to any material fact and the moving party is entitled to judgment as a matter of law.
+
+Q: What is international arbitration?
+A: International arbitration is a private, consensual dispute resolution mechanism in which neutral arbitrators issue a binding award enforceable across borders under the New York Convention.
+
+Q: What is sovereign immunity?
+A: Sovereign immunity is a doctrine of international law protecting a state and its property from the jurisdiction of foreign national courts, subject to commercial activity exceptions.
+
+Q: What is pacta sunt servanda?
+A: Pacta sunt servanda is a foundational rule of international treaty law stating that agreements lawfully entered into by states are binding and must be performed in good faith.
+
+Q: What is GDPR data minimization?
+A: Under the General Data Protection Regulation, data minimization requires controllers to collect and process only personal data that is adequate, relevant, and strictly necessary for a specified lawful purpose.
+
+Q: What is the right to erasure under GDPR?
+A: The right to erasure, or right to be forgotten, allows data subjects to obtain the deletion of their personal data without undue delay when it is no longer necessary or consent is withdrawn.
+
+Q: What is wrongful termination in employment law?
+A: Wrongful termination occurs when an employer dismisses an employee in breach of an employment contract, statutory anti-discrimination protections, or public policy against retaliation.
+
+Q: What is a non-compete covenant?
+A: A non-compete covenant restricts a former employee or seller from competing within a defined geographic area and time period; courts enforce it only when reasonable to protect legitimate business interests.
+
+Q: What is antitrust or competition law?
+A: Antitrust law promotes fair market competition by prohibiting cartels, price fixing, bid rigging, unlawful monopolies, and anticompetitive mergers that harm consumers.
+
+Q: What is equitable estoppel?
+A: Equitable estoppel prevents a party from asserting a legal right or factual position that contradicts its prior conduct or representation when another party reasonably relied upon it to their detriment.
+
+Q: What is unjust enrichment?
+A: Unjust enrichment is an equitable restitution claim requiring a defendant to return a benefit conferred by the plaintiff when retaining it without payment would be legally unjust.
+
+Q: What is an injunction?
+A: An injunction is a court order compelling a party to do or refrain from performing a specific act, granted to prevent irreparable harm where monetary damages are insufficient.
+
+Q: What is choice of law in international contracts?
+A: A choice-of-law clause designates which jurisdiction's substantive legal system governs the interpretation, validity, and enforcement of a cross-border contract.
+
+Q: What is subrogation in insurance law?
+A: Subrogation allows an insurer that has compensated its insured for a covered loss to step into the insured's legal shoes and pursue recovery against the responsible third party.
+
+Q: What is bankruptcy automatic stay?
+A: An automatic stay is an immediate statutory injunction triggered upon filing for bankruptcy that halts most creditor collection actions, lawsuits, and foreclosures against the debtor's estate.
+
+Q: What is insider trading?
+A: Insider trading is the unlawful buying or selling of publicly traded securities while in possession of material non-public information in breach of a fiduciary or confidentiality duty.
+
+Q: What is escrow in commercial transactions?
+A: Escrow is a contractual arrangement in which an independent third party holds funds, deeds, or source code and releases them only upon satisfaction of agreed closing conditions.
+
+Q: What is severability in a contract?
+A: A severability clause provides that if a court finds one provision of a contract invalid or unenforceable, the remaining valid provisions continue in full force and effect.
+
+Q: What is constructive dismissal?
+A: Constructive dismissal occurs when an employer unilaterally creates intolerable working conditions or breaches core employment terms, effectively forcing the employee to resign.

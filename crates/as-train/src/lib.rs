@@ -25,7 +25,7 @@ pub use csv::{
 };
 pub use data::{Batch, DataLoader, Dataset, InMemoryDataset, Sample};
 pub use metrics::{EpochMetrics, MetricsTracker, classification_accuracy};
-pub use plot::render_training_svg;
+pub use plot::{render_training_png, render_training_svg};
 pub use trainer::{
     BestCheckpointCallback, Callback, CallbackAction, EarlyStopping, EpochContext,
     JsonlLoggerCallback, StepContext, TrainConfig, TrainReport, TrainState, Trainer,

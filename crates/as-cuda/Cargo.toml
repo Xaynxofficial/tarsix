@@ -10,3 +10,7 @@ description = "Isolated NVIDIA CUDA / cuBLAS dynamic FFI backend (zero external 
 as-core = { path = "../as-core" }
 as-backend = { path = "../as-backend" }
 as-cpu = { path = "../as-cpu" }
+
+[dev-dependencies]
+as-autograd = { path = "../as-autograd" }
+as-tensor = { path = "../as-tensor" }

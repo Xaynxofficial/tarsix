@@ -34,6 +34,9 @@ def _load_library(lib_path: str | os.PathLike[str] | None = None) -> ctypes.CDLL
     lib.as_tensor_ones.argtypes = [u32_p, ctypes.c_size_t]
     lib.as_tensor_ones.restype = ctypes.c_uint32
 
+    lib.as_tensor_full.argtypes = [u32_p, ctypes.c_size_t, ctypes.c_float]
+    lib.as_tensor_full.restype = ctypes.c_uint32
+
     lib.as_tensor_from_f32.argtypes = [f32_p, ctypes.c_size_t, u32_p, ctypes.c_size_t]
     lib.as_tensor_from_f32.restype = ctypes.c_uint32
 
@@ -41,18 +44,41 @@ def _load_library(lib_path: str | os.PathLike[str] | None = None) -> ctypes.CDLL
         getattr(lib, fn).argtypes = [ctypes.c_uint32, ctypes.c_uint32]
         getattr(lib, fn).restype = ctypes.c_uint32
 
+    for fn in (
+        "as_tensor_neg",
+        "as_tensor_exp",
+        "as_tensor_ln",
+        "as_tensor_sqrt",
+        "as_tensor_relu",
+        "as_tensor_sigmoid",
+        "as_tensor_tanh",
+        "as_tensor_gelu",
+        "as_tensor_sum",
+        "as_tensor_mean",
+    ):
+        getattr(lib, fn).argtypes = [ctypes.c_uint32]
+        getattr(lib, fn).restype = ctypes.c_uint32
+
+    lib.as_tensor_softmax.argtypes = [ctypes.c_uint32, ctypes.c_size_t]
+    lib.as_tensor_softmax.restype = ctypes.c_uint32
+
+    lib.as_tensor_sum_axis.argtypes = [ctypes.c_uint32, ctypes.c_size_t, ctypes.c_uint32]
+    lib.as_tensor_sum_axis.restype = ctypes.c_uint32
+
     lib.as_tensor_transpose.argtypes = [ctypes.c_uint32, ctypes.c_size_t, ctypes.c_size_t]
     lib.as_tensor_transpose.restype = ctypes.c_uint32
 
     lib.as_tensor_reshape.argtypes = [ctypes.c_uint32, u32_p, ctypes.c_size_t]
     lib.as_tensor_reshape.restype = ctypes.c_uint32
 
-    for fn in ("as_tensor_sum", "as_tensor_mean"):
-        getattr(lib, fn).argtypes = [ctypes.c_uint32]
-        getattr(lib, fn).restype = ctypes.c_uint32
-
     lib.as_tensor_numel.argtypes = [ctypes.c_uint32]
     lib.as_tensor_numel.restype = ctypes.c_size_t
+
+    lib.as_tensor_rank.argtypes = [ctypes.c_uint32]
+    lib.as_tensor_rank.restype = ctypes.c_size_t
+
+    lib.as_tensor_shape.argtypes = [ctypes.c_uint32, u32_p, ctypes.c_size_t]
+    lib.as_tensor_shape.restype = ctypes.c_int32
 
     lib.as_tensor_read_f32.argtypes = [ctypes.c_uint32, f32_p, ctypes.c_size_t]
     lib.as_tensor_read_f32.restype = ctypes.c_int32
@@ -104,6 +130,55 @@ class Tensor:
         lib = cls._get_lib()
         shape_arr = (ctypes.c_uint32 * len(shape))(*shape)
         return cls(lib.as_tensor_ones(shape_arr, len(shape)), lib)
+
+    @classmethod
+    def full(cls, shape: Sequence[int], value: float) -> Tensor:
+        lib = cls._get_lib()
+        shape_arr = (ctypes.c_uint32 * len(shape))(*shape)
+        return cls(lib.as_tensor_full(shape_arr, len(shape), ctypes.c_float(value)), lib)
+
+    @property
+    def shape(self) -> list[int]:
+        r = self._lib.as_tensor_rank(self._handle)
+        if r == 0:
+            return []
+        buf = (ctypes.c_uint32 * r)()
+        rc = self._lib.as_tensor_shape(self._handle, buf, r)
+        if rc != 0:
+            raise RuntimeError(f"as_tensor_shape failed with status {rc}")
+        return [int(buf[i]) for i in range(r)]
+
+    def neg(self) -> Tensor:
+        return Tensor(self._lib.as_tensor_neg(self._handle), self._lib)
+
+    def exp(self) -> Tensor:
+        return Tensor(self._lib.as_tensor_exp(self._handle), self._lib)
+
+    def ln(self) -> Tensor:
+        return Tensor(self._lib.as_tensor_ln(self._handle), self._lib)
+
+    def sqrt(self) -> Tensor:
+        return Tensor(self._lib.as_tensor_sqrt(self._handle), self._lib)
+
+    def relu(self) -> Tensor:
+        return Tensor(self._lib.as_tensor_relu(self._handle), self._lib)
+
+    def sigmoid(self) -> Tensor:
+        return Tensor(self._lib.as_tensor_sigmoid(self._handle), self._lib)
+
+    def tanh(self) -> Tensor:
+        return Tensor(self._lib.as_tensor_tanh(self._handle), self._lib)
+
+    def gelu(self) -> Tensor:
+        return Tensor(self._lib.as_tensor_gelu(self._handle), self._lib)
+
+    def softmax(self, axis: int = -1) -> Tensor:
+        ax = axis if axis >= 0 else len(self.shape) + axis
+        return Tensor(self._lib.as_tensor_softmax(self._handle, ax), self._lib)
+
+    def sum_axis(self, axis: int, keepdim: bool = False) -> Tensor:
+        ax = axis if axis >= 0 else len(self.shape) + axis
+        return Tensor(self._lib.as_tensor_sum_axis(self._handle, ax, 1 if keepdim else 0), self._lib)
 
     def __add__(self, other: Tensor) -> Tensor:
         return Tensor(self._lib.as_tensor_add(self._handle, other._handle), self._lib)

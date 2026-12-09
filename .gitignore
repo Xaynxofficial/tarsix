@@ -1,5 +1,8 @@
 /target
+/models
 **/*.rs.bk
 *.profraw
 *.profdata
+*.pyc
+__pycache__/
 .DS_Store

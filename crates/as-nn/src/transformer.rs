@@ -1,32 +1,32 @@
-//! Multi-Head Self-Attention and Pre-Norm Transformer Block.
+//! Multi-Head Self-Attention and Pre-Norm Transformer Block generic over any [`Backend`].
 
 use as_autograd::{Tape, VarId};
 use as_core::{DType, Error, Result};
-use as_tensor::Tensor;
+use as_tensor::{Backend, CpuBackend, Tensor};
 
 use crate::activations::{gelu, softmax};
 use crate::init::Rng;
 use crate::layers::{LayerNorm, Linear};
 use crate::module::{Module, Param};
 
-/// Multi-Head Self-Attention layer supporting optional causal masking.
+/// Multi-Head Self-Attention layer supporting optional causal masking on any [`Backend`].
 #[derive(Debug, Clone)]
-pub struct MultiHeadAttention {
+pub struct MultiHeadAttention<B: Backend = CpuBackend> {
     /// Query projection `[embed_dim, embed_dim]`.
-    pub w_q: Linear,
+    pub w_q: Linear<B>,
     /// Key projection `[embed_dim, embed_dim]`.
-    pub w_k: Linear,
+    pub w_k: Linear<B>,
     /// Value projection `[embed_dim, embed_dim]`.
-    pub w_v: Linear,
+    pub w_v: Linear<B>,
     /// Output projection `[embed_dim, embed_dim]`.
-    pub w_o: Linear,
+    pub w_o: Linear<B>,
     embed_dim: usize,
     num_heads: usize,
     head_dim: usize,
 }
 
-impl MultiHeadAttention {
-    /// Creates a new [`MultiHeadAttention`] layer.
+impl MultiHeadAttention<CpuBackend> {
+    /// Creates a new [`MultiHeadAttention`] layer on `CpuBackend`.
     pub fn new(
         prefix: &str,
         embed_dim: usize,
@@ -34,9 +34,23 @@ impl MultiHeadAttention {
         dtype: DType,
         rng: &mut Rng,
     ) -> Result<Self> {
+        Self::new_on(prefix, embed_dim, num_heads, dtype, rng, CpuBackend::new())
+    }
+}
+
+impl<B: Backend> MultiHeadAttention<B> {
+    /// Creates a new [`MultiHeadAttention`] layer on any [`Backend`].
+    pub fn new_on(
+        prefix: &str,
+        embed_dim: usize,
+        num_heads: usize,
+        dtype: DType,
+        rng: &mut Rng,
+        backend: B,
+    ) -> Result<Self> {
         if num_heads == 0 || embed_dim % num_heads != 0 {
             return Err(Error::InvalidArgument {
-                context: "MultiHeadAttention::new",
+                context: "MultiHeadAttention::new_on",
                 reason: format!(
                     "embed_dim ({embed_dim}) must be divisible by num_heads ({num_heads})"
                 ),
@@ -44,10 +58,42 @@ impl MultiHeadAttention {
         }
         let head_dim = embed_dim / num_heads;
         Ok(Self {
-            w_q: Linear::new(&format!("{prefix}.w_q"), embed_dim, embed_dim, false, dtype, rng)?,
-            w_k: Linear::new(&format!("{prefix}.w_k"), embed_dim, embed_dim, false, dtype, rng)?,
-            w_v: Linear::new(&format!("{prefix}.w_v"), embed_dim, embed_dim, false, dtype, rng)?,
-            w_o: Linear::new(&format!("{prefix}.w_o"), embed_dim, embed_dim, false, dtype, rng)?,
+            w_q: Linear::new_on(
+                &format!("{prefix}.w_q"),
+                embed_dim,
+                embed_dim,
+                false,
+                dtype,
+                rng,
+                backend.clone(),
+            )?,
+            w_k: Linear::new_on(
+                &format!("{prefix}.w_k"),
+                embed_dim,
+                embed_dim,
+                false,
+                dtype,
+                rng,
+                backend.clone(),
+            )?,
+            w_v: Linear::new_on(
+                &format!("{prefix}.w_v"),
+                embed_dim,
+                embed_dim,
+                false,
+                dtype,
+                rng,
+                backend.clone(),
+            )?,
+            w_o: Linear::new_on(
+                &format!("{prefix}.w_o"),
+                embed_dim,
+                embed_dim,
+                false,
+                dtype,
+                rng,
+                backend,
+            )?,
             embed_dim,
             num_heads,
             head_dim,
@@ -57,7 +103,7 @@ impl MultiHeadAttention {
     /// Forward pass for `x` of shape `[batch, seq_len, embed_dim]`.
     pub fn forward(
         &self,
-        tape: &mut Tape,
+        tape: &mut Tape<B>,
         x: VarId,
         causal: bool,
     ) -> Result<(VarId, Vec<VarId>)> {
@@ -80,6 +126,7 @@ impl MultiHeadAttention {
             });
         }
         let dtype = x_val.dtype();
+        let backend = x_val.backend().clone();
 
         let (q_lin, p_q) = self.w_q.forward(tape, x)?;
         let (k_lin, p_k) = self.w_k.forward(tape, x)?;
@@ -95,26 +142,43 @@ impl MultiHeadAttention {
 
         let kt = tape.transpose(k, 2, 3)?; // [B, H, Hd, T]
         let scale = tape.var(
-            Tensor::full(vec![], 1.0 / (self.head_dim as f64).sqrt(), dtype)?,
+            Tensor::full_on(
+                vec![],
+                1.0 / (self.head_dim as f64).sqrt(),
+                dtype,
+                backend.clone(),
+            )?,
             false,
         );
         let qk = tape.matmul(q, kt)?;
         let mut scores = tape.mul(qk, scale)?; // [B, H, T, T]
 
         if causal && seq > 1 {
-            let mut mask = vec![0.0f64; seq * seq];
-            for i in 0..seq {
-                for j in (i + 1)..seq {
-                    if let Some(slot) = mask.get_mut(i * seq + j) {
-                        *slot = -1e9;
+            let m_t = if dtype == DType::F32 {
+                let mut mask = vec![0.0f32; seq * seq];
+                for i in 0..seq {
+                    for j in (i + 1)..seq {
+                        if let Some(slot) = mask.get_mut(i * seq + j) {
+                            *slot = -1e9;
+                        }
                     }
                 }
-            }
-            let m_f64 = Tensor::from_f64(&mask, vec![1, 1, seq, seq])?;
-            let m_t = if dtype == DType::F64 {
-                m_f64
+                Tensor::from_f32_on(&mask, vec![1, 1, seq, seq], backend)?
             } else {
-                m_f64.to_dtype(dtype)?
+                let mut mask = vec![0.0f64; seq * seq];
+                for i in 0..seq {
+                    for j in (i + 1)..seq {
+                        if let Some(slot) = mask.get_mut(i * seq + j) {
+                            *slot = -1e9;
+                        }
+                    }
+                }
+                let m_f64 = Tensor::from_f64_on(&mask, vec![1, 1, seq, seq], backend)?;
+                if dtype == DType::F64 {
+                    m_f64
+                } else {
+                    m_f64.to_dtype(dtype)?
+                }
             };
             let m_var = tape.var(m_t, false);
             scores = tape.add(scores, m_var)?;
@@ -135,8 +199,8 @@ impl MultiHeadAttention {
     }
 }
 
-impl Module for MultiHeadAttention {
-    fn parameters(&self) -> Vec<&Param> {
+impl<B: Backend> Module<B> for MultiHeadAttention<B> {
+    fn parameters(&self) -> Vec<&Param<B>> {
         let mut p = Vec::new();
         p.extend(self.w_q.parameters());
         p.extend(self.w_k.parameters());
@@ -145,7 +209,7 @@ impl Module for MultiHeadAttention {
         p
     }
 
-    fn parameters_mut(&mut self) -> Vec<&mut Param> {
+    fn parameters_mut(&mut self) -> Vec<&mut Param<B>> {
         let mut p = Vec::new();
         p.extend(self.w_q.parameters_mut());
         p.extend(self.w_k.parameters_mut());
@@ -155,24 +219,24 @@ impl Module for MultiHeadAttention {
     }
 }
 
-/// Standard Pre-Norm Transformer block:
+/// Standard Pre-Norm Transformer block on any [`Backend`]:
 /// `x = x + MHA(LN1(x))`, `x = x + FFN(LN2(x))`.
 #[derive(Debug, Clone)]
-pub struct TransformerBlock {
+pub struct TransformerBlock<B: Backend = CpuBackend> {
     /// Pre-attention layer normalization.
-    pub ln1: LayerNorm,
+    pub ln1: LayerNorm<B>,
     /// Multi-head self-attention.
-    pub attn: MultiHeadAttention,
+    pub attn: MultiHeadAttention<B>,
     /// Pre-FFN layer normalization.
-    pub ln2: LayerNorm,
+    pub ln2: LayerNorm<B>,
     /// Feed-forward expansion layer.
-    pub ff_up: Linear,
+    pub ff_up: Linear<B>,
     /// Feed-forward projection layer.
-    pub ff_down: Linear,
+    pub ff_down: Linear<B>,
 }
 
-impl TransformerBlock {
-    /// Creates a new [`TransformerBlock`].
+impl TransformerBlock<CpuBackend> {
+    /// Creates a new [`TransformerBlock`] on `CpuBackend`.
     pub fn new(
         prefix: &str,
         embed_dim: usize,
@@ -181,37 +245,63 @@ impl TransformerBlock {
         dtype: DType,
         rng: &mut Rng,
     ) -> Result<Self> {
+        Self::new_on(
+            prefix,
+            embed_dim,
+            num_heads,
+            ff_hidden_dim,
+            dtype,
+            rng,
+            CpuBackend::new(),
+        )
+    }
+}
+
+impl<B: Backend> TransformerBlock<B> {
+    /// Creates a new [`TransformerBlock`] on any [`Backend`].
+    pub fn new_on(
+        prefix: &str,
+        embed_dim: usize,
+        num_heads: usize,
+        ff_hidden_dim: usize,
+        dtype: DType,
+        rng: &mut Rng,
+        backend: B,
+    ) -> Result<Self> {
         Ok(Self {
-            ln1: LayerNorm::new(&format!("{prefix}.ln1"), embed_dim, 1e-5, dtype)?,
-            attn: MultiHeadAttention::new(
+            ln1: LayerNorm::new_on(&format!("{prefix}.ln1"), embed_dim, 1e-5, dtype, backend.clone())?,
+            attn: MultiHeadAttention::new_on(
                 &format!("{prefix}.attn"),
                 embed_dim,
                 num_heads,
                 dtype,
                 rng,
+                backend.clone(),
             )?,
-            ln2: LayerNorm::new(&format!("{prefix}.ln2"), embed_dim, 1e-5, dtype)?,
-            ff_up: Linear::new(
+            ln2: LayerNorm::new_on(&format!("{prefix}.ln2"), embed_dim, 1e-5, dtype, backend.clone())?,
+            ff_up: Linear::new_on(
                 &format!("{prefix}.ff_up"),
                 embed_dim,
                 ff_hidden_dim,
                 true,
                 dtype,
                 rng,
+                backend.clone(),
             )?,
-            ff_down: Linear::new(
+            ff_down: Linear::new_on(
                 &format!("{prefix}.ff_down"),
                 ff_hidden_dim,
                 embed_dim,
                 true,
                 dtype,
                 rng,
+                backend,
             )?,
         })
     }
 
     /// Forward pass for `x` of shape `[batch, seq_len, embed_dim]`.
-    pub fn forward(&self, tape: &mut Tape, x: VarId, causal: bool) -> Result<(VarId, Vec<VarId>)> {
+    pub fn forward(&self, tape: &mut Tape<B>, x: VarId, causal: bool) -> Result<(VarId, Vec<VarId>)> {
         let (h1, p1) = self.ln1.forward(tape, x)?;
         let (a_out, p_attn) = self.attn.forward(tape, h1, causal)?;
         let res1 = tape.add(x, a_out)?;
@@ -232,8 +322,8 @@ impl TransformerBlock {
     }
 }
 
-impl Module for TransformerBlock {
-    fn parameters(&self) -> Vec<&Param> {
+impl<B: Backend> Module<B> for TransformerBlock<B> {
+    fn parameters(&self) -> Vec<&Param<B>> {
         let mut p = Vec::new();
         p.extend(self.ln1.parameters());
         p.extend(self.attn.parameters());
@@ -243,7 +333,7 @@ impl Module for TransformerBlock {
         p
     }
 
-    fn parameters_mut(&mut self) -> Vec<&mut Param> {
+    fn parameters_mut(&mut self) -> Vec<&mut Param<B>> {
         let mut p = Vec::new();
         p.extend(self.ln1.parameters_mut());
         p.extend(self.attn.parameters_mut());

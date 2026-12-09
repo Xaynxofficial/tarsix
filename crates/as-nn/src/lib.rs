@@ -19,17 +19,23 @@
 )]
 
 pub mod activations;
+pub mod flash_attn;
 pub mod init;
 pub mod layers;
 pub mod lora;
 pub mod loss;
+pub mod moe;
 pub mod module;
 pub mod transformer;
 
 pub use activations::{gelu, log_softmax, sigmoid, silu, softmax, tanh};
-pub use init::{Rng, kaiming_normal, xavier_uniform};
+pub use flash_attn::{
+    FlashAttnConfig, FlashAttnOutput, flash_attention_backward, flash_attention_forward,
+};
+pub use init::{Rng, kaiming_normal, kaiming_normal_on, xavier_uniform, xavier_uniform_on};
 pub use layers::{Conv2d, Dropout, Embedding, LayerNorm, Linear, RmsNorm};
 pub use lora::LoRALinear;
 pub use loss::{cross_entropy_loss, mse_loss};
+pub use moe::{ExpertMlp, MoeConfig, MoeLayer, MoeOutput};
 pub use module::{Module, Param};
 pub use transformer::{MultiHeadAttention, TransformerBlock};

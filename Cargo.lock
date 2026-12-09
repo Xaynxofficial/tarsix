@@ -70,17 +70,21 @@ dependencies = [
 name = "as-cuda"
 version = "0.1.0"
 dependencies = [
+ "as-autograd",
  "as-backend",
  "as-core",
  "as-cpu",
+ "as-tensor",
 ]
 
 [[package]]
 name = "as-dist"
 version = "0.1.0"
 dependencies = [
+ "as-autograd",
  "as-core",
  "as-nn",
+ "as-optim",
  "as-tensor",
 ]
 
@@ -133,9 +137,13 @@ name = "as-metal"
 version = "0.1.0"
 dependencies = [
  "as-accel",
+ "as-autograd",
  "as-backend",
  "as-core",
  "as-cpu",
+ "as-nn",
+ "as-optim",
+ "as-tensor",
 ]
 
 [[package]]
@@ -151,6 +159,7 @@ dependencies = [
 name = "as-optim"
 version = "0.1.0"
 dependencies = [
+ "as-autograd",
  "as-core",
  "as-nn",
  "as-tensor",
@@ -229,5 +238,6 @@ name = "as-wasm"
 version = "0.1.0"
 dependencies = [
  "as-core",
+ "as-llm",
  "as-tensor",
 ]

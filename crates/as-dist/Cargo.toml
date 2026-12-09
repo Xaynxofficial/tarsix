@@ -10,6 +10,10 @@ description = "Zero-dependency Distributed Compute: Ring-AllReduce, TCP multi-ma
 as-core = { path = "../as-core" }
 as-tensor = { path = "../as-tensor" }
 as-nn = { path = "../as-nn" }
+as-optim = { path = "../as-optim" }
+
+[dev-dependencies]
+as-autograd = { path = "../as-autograd" }
 
 [lints]
 workspace = true

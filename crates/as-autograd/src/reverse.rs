@@ -4,35 +4,45 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use as_backend::Backend;
 use as_core::{DType, Error, Result, Shape};
-use as_tensor::Tensor;
+use as_tensor::{CpuBackend, Tensor};
 
 /// Strongly typed handle to a recorded variable on a [`Tape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VarId(pub usize);
 
 /// Type alias for a checkpointed subgraph recomputation closure.
-type RecomputeFn = Rc<dyn Fn(&mut Tape, &[VarId]) -> Result<VarId>>;
+type RecomputeFn<B> = Rc<dyn Fn(&mut Tape<B>, &[VarId]) -> Result<VarId>>;
 
-/// Gradient accumulator mapping [`VarId`] to accumulated gradient [`Tensor`]s.
-#[derive(Debug, Clone, Default)]
-pub struct Gradients {
-    grads: HashMap<VarId, Tensor>,
+/// Gradient accumulator mapping [`VarId`] to accumulated gradient [`Tensor`]s
+/// on any [`Backend`] (`CpuBackend`, `MetalBackend`, `CudaBackend`, etc.).
+#[derive(Debug, Clone)]
+pub struct Gradients<B: Backend = CpuBackend> {
+    grads: HashMap<VarId, Tensor<B>>,
 }
 
-impl Gradients {
+impl<B: Backend> Default for Gradients<B> {
+    fn default() -> Self {
+        Self {
+            grads: HashMap::new(),
+        }
+    }
+}
+
+impl<B: Backend> Gradients<B> {
     /// Creates an empty gradient map.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Returns the accumulated gradient for `var`, if any.
-    pub fn get(&self, var: VarId) -> Option<&Tensor> {
+    pub fn get(&self, var: VarId) -> Option<&Tensor<B>> {
         self.grads.get(&var)
     }
 
     /// Accumulates `grad` into `var`'s gradient slot (adding if already present).
-    pub fn accumulate(&mut self, var: VarId, grad: Tensor) -> Result<()> {
+    pub fn accumulate(&mut self, var: VarId, grad: Tensor<B>) -> Result<()> {
         if let Some(existing) = self.grads.get_mut(&var) {
             *existing = existing.add(&grad)?;
         } else {
@@ -57,8 +67,7 @@ impl Gradients {
     }
 }
 
-#[derive(Clone)]
-enum TapeOp {
+enum TapeOp<B: Backend> {
     Leaf,
     Add,
     Sub,
@@ -98,28 +107,34 @@ enum TapeOp {
         padding: usize,
     },
     Checkpoint {
-        recompute: RecomputeFn,
+        recompute: RecomputeFn<B>,
     },
 }
 
-struct TapeEntry {
-    op: TapeOp,
+struct TapeEntry<B: Backend> {
+    op: TapeOp<B>,
     inputs: Vec<VarId>,
-    value: Tensor,
+    value: Tensor<B>,
     requires_grad: bool,
 }
 
-/// Dynamic reverse-mode automatic differentiation tape.
+/// Hardware-independent dynamic reverse-mode automatic differentiation tape.
 ///
-/// Records tensor operations in forward order and computes exact gradients
-/// via reverse-mode backpropagation.
-#[derive(Default)]
-pub struct Tape {
-    entries: Vec<TapeEntry>,
+/// Records tensor operations in forward order on any [`Backend`] (`CpuBackend`,
+/// `MetalBackend`, `CudaBackend`, etc.) and computes exact gradients via
+/// reverse-mode backpropagation. Defaults to [`CpuBackend`].
+pub struct Tape<B: Backend = CpuBackend> {
+    entries: Vec<TapeEntry<B>>,
     grad_enabled: bool,
 }
 
-impl Tape {
+impl<B: Backend> Default for Tape<B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B: Backend> Tape<B> {
     /// Creates a new [`Tape`] with gradient recording enabled.
     pub fn new() -> Self {
         Self {
@@ -139,7 +154,7 @@ impl Tape {
     }
 
     /// Registers a leaf tensor on the tape.
-    pub fn var(&mut self, tensor: Tensor, requires_grad: bool) -> VarId {
+    pub fn var(&mut self, tensor: Tensor<B>, requires_grad: bool) -> VarId {
         let id = VarId(self.entries.len());
         self.entries.push(TapeEntry {
             op: TapeOp::Leaf,
@@ -151,7 +166,7 @@ impl Tape {
     }
 
     /// Borrows the forward primal [`Tensor`] for `var`.
-    pub fn value(&self, var: VarId) -> Result<&Tensor> {
+    pub fn value(&self, var: VarId) -> Result<&Tensor<B>> {
         self.entries
             .get(var.0)
             .map(|e| &e.value)
@@ -172,7 +187,7 @@ impl Tape {
             })
     }
 
-    fn record(&mut self, op: TapeOp, inputs: Vec<VarId>, value: Tensor) -> Result<VarId> {
+    fn record(&mut self, op: TapeOp<B>, inputs: Vec<VarId>, value: Tensor<B>) -> Result<VarId> {
         let mut req = false;
         if self.grad_enabled {
             for &inp in &inputs {
@@ -375,12 +390,12 @@ impl Tape {
     /// During `backward`, the subgraph is recomputed on demand to propagate gradients.
     pub fn checkpoint<F>(&mut self, inputs: &[VarId], build: F) -> Result<VarId>
     where
-        F: Fn(&mut Tape, &[VarId]) -> Result<VarId> + 'static,
+        F: Fn(&mut Tape<B>, &[VarId]) -> Result<VarId> + 'static,
     {
-        let recompute: RecomputeFn = Rc::new(build);
+        let recompute: RecomputeFn<B> = Rc::new(build);
 
         // Forward pass on an ephemeral no-grad scratch tape (intermediates are dropped)
-        let mut scratch = Tape::new();
+        let mut scratch = Tape::<B>::new();
         scratch.set_grad_enabled(false);
         let mut local_inputs = Vec::with_capacity(inputs.len());
         for &inp in inputs {
@@ -398,7 +413,7 @@ impl Tape {
 
     /// Computes reverse-mode gradients of scalar `loss` with respect to all
     /// ancestor variables that require gradients.
-    pub fn backward(&self, loss: VarId) -> Result<Gradients> {
+    pub fn backward(&self, loss: VarId) -> Result<Gradients<B>> {
         let mut grads = Gradients::new();
         self.backward_into(loss, &mut grads)?;
         Ok(grads)
@@ -406,7 +421,7 @@ impl Tape {
 
     /// Computes reverse-mode gradients of scalar `loss` and accumulates them
     /// into `grads` (supporting multi-step gradient accumulation).
-    pub fn backward_into(&self, loss: VarId, grads: &mut Gradients) -> Result<()> {
+    pub fn backward_into(&self, loss: VarId, grads: &mut Gradients<B>) -> Result<()> {
         let loss_val = self.value(loss)?;
         if loss_val.numel() != 1 {
             return Err(Error::InvalidArgument {
@@ -417,7 +432,11 @@ impl Tape {
                 ),
             });
         }
-        let seed = Tensor::ones(loss_val.dims().to_vec(), loss_val.dtype())?;
+        let seed = Tensor::ones_on(
+            loss_val.dims().to_vec(),
+            loss_val.dtype(),
+            loss_val.backend().clone(),
+        )?;
         self.backward_with_seed_into(loss, seed, grads)
     }
 
@@ -426,8 +445,8 @@ impl Tape {
     pub fn backward_with_seed_into(
         &self,
         root: VarId,
-        seed: Tensor,
-        grads: &mut Gradients,
+        seed: Tensor<B>,
+        grads: &mut Gradients<B>,
     ) -> Result<()> {
         let root_val = self.value(root)?;
         if root_val.shape() != seed.shape() {
@@ -538,7 +557,12 @@ impl Tape {
                 TapeOp::Sqrt => {
                     let x = unary_input(&entry.inputs)?;
                     if self.requires_grad(x)? {
-                        let two = Tensor::full(vec![], 2.0, entry.value.dtype())?;
+                        let two = Tensor::full_on(
+                            vec![],
+                            2.0,
+                            entry.value.dtype(),
+                            entry.value.backend().clone(),
+                        )?;
                         let denom = entry.value.mul(&two)?;
                         local_grads.accumulate(x, grad_out.div(&denom)?)?;
                     }
@@ -554,7 +578,8 @@ impl Tape {
                     let x = unary_input(&entry.inputs)?;
                     if self.requires_grad(x)? {
                         let vx = self.value(x)?;
-                        let p_scalar = Tensor::full(vec![], *p, vx.dtype())?;
+                        let p_scalar =
+                            Tensor::full_on(vec![], *p, vx.dtype(), vx.backend().clone())?;
                         let deriv = vx.powf(*p - 1.0)?.mul(&p_scalar)?;
                         local_grads.accumulate(x, grad_out.mul(&deriv)?)?;
                     }
@@ -610,7 +635,12 @@ impl Tape {
                 } => {
                     let x = unary_input(&entry.inputs)?;
                     if self.requires_grad(x)? {
-                        let scale = Tensor::full(vec![], 1.0 / (*count as f64), grad_out.dtype())?;
+                        let scale = Tensor::full_on(
+                            vec![],
+                            1.0 / (*count as f64),
+                            grad_out.dtype(),
+                            grad_out.backend().clone(),
+                        )?;
                         let scaled = grad_out.mul(&scale)?;
                         let expanded =
                             expand_reduced_grad(&scaled, input_shape, *axis, *keepdim)?;
@@ -639,7 +669,7 @@ impl Tape {
                 }
                 TapeOp::Checkpoint { recompute } => {
                     // Recompute local subgraph with grad tracking enabled
-                    let mut local_tape = Tape::new();
+                    let mut local_tape = Tape::<B>::new();
                     let mut local_inputs = Vec::with_capacity(entry.inputs.len());
                     for &inp in &entry.inputs {
                         let t = self.value(inp)?.clone();
@@ -647,7 +677,7 @@ impl Tape {
                         local_inputs.push(local_tape.var(t, req));
                     }
                     let local_out = recompute(&mut local_tape, &local_inputs)?;
-                    let mut sub_grads = Gradients::new();
+                    let mut sub_grads = Gradients::<B>::new();
                     local_tape.backward_with_seed_into(local_out, grad_out, &mut sub_grads)?;
 
                     for (&orig_inp, &loc_inp) in entry.inputs.iter().zip(local_inputs.iter()) {
@@ -684,7 +714,7 @@ fn binary_inputs(inputs: &[VarId]) -> Result<(VarId, VarId)> {
 }
 
 /// Reduces a gradient tensor back to `target_shape` by summing over broadcasted axes.
-pub(crate) fn unbroadcast(grad: &Tensor, target_shape: &Shape) -> Result<Tensor> {
+pub(crate) fn unbroadcast<B: Backend>(grad: &Tensor<B>, target_shape: &Shape) -> Result<Tensor<B>> {
     if grad.shape() == target_shape {
         return Ok(grad.clone());
     }
@@ -702,12 +732,12 @@ pub(crate) fn unbroadcast(grad: &Tensor, target_shape: &Shape) -> Result<Tensor>
     Ok(cur)
 }
 
-fn expand_reduced_grad(
-    grad: &Tensor,
+fn expand_reduced_grad<B: Backend>(
+    grad: &Tensor<B>,
     input_shape: &Shape,
     axis: Option<usize>,
     keepdim: bool,
-) -> Result<Tensor> {
+) -> Result<Tensor<B>> {
     let reshaped = match axis {
         None => grad.reshape(vec![1; input_shape.rank()])?,
         Some(ax) => {
@@ -723,7 +753,8 @@ fn expand_reduced_grad(
         .contiguous()
 }
 
-fn gt_zero_mask(x: &Tensor) -> Result<Tensor> {
+fn gt_zero_mask<B: Backend>(x: &Tensor<B>) -> Result<Tensor<B>> {
+    let backend = x.backend().clone();
     match x.dtype() {
         DType::F32 => {
             let vals: Vec<f32> = x
@@ -731,7 +762,7 @@ fn gt_zero_mask(x: &Tensor) -> Result<Tensor> {
                 .into_iter()
                 .map(|v| if v > 0.0 { 1.0 } else { 0.0 })
                 .collect();
-            Tensor::from_f32(&vals, x.dims().to_vec())
+            Tensor::from_f32_on(&vals, x.dims().to_vec(), backend)
         }
         DType::F64 => {
             let vals: Vec<f64> = x
@@ -739,7 +770,7 @@ fn gt_zero_mask(x: &Tensor) -> Result<Tensor> {
                 .into_iter()
                 .map(|v| if v > 0.0 { 1.0 } else { 0.0 })
                 .collect();
-            Tensor::from_f64(&vals, x.dims().to_vec())
+            Tensor::from_f64_on(&vals, x.dims().to_vec(), backend)
         }
         dtype => Err(Error::UnsupportedDType {
             op: "relu_backward",
@@ -748,7 +779,8 @@ fn gt_zero_mask(x: &Tensor) -> Result<Tensor> {
     }
 }
 
-fn sign_mask(x: &Tensor) -> Result<Tensor> {
+fn sign_mask<B: Backend>(x: &Tensor<B>) -> Result<Tensor<B>> {
+    let backend = x.backend().clone();
     match x.dtype() {
         DType::F32 => {
             let vals: Vec<f32> = x
@@ -764,7 +796,7 @@ fn sign_mask(x: &Tensor) -> Result<Tensor> {
                     }
                 })
                 .collect();
-            Tensor::from_f32(&vals, x.dims().to_vec())
+            Tensor::from_f32_on(&vals, x.dims().to_vec(), backend)
         }
         DType::F64 => {
             let vals: Vec<f64> = x
@@ -780,7 +812,7 @@ fn sign_mask(x: &Tensor) -> Result<Tensor> {
                     }
                 })
                 .collect();
-            Tensor::from_f64(&vals, x.dims().to_vec())
+            Tensor::from_f64_on(&vals, x.dims().to_vec(), backend)
         }
         dtype => Err(Error::UnsupportedDType {
             op: "abs_backward",
@@ -789,13 +821,13 @@ fn sign_mask(x: &Tensor) -> Result<Tensor> {
     }
 }
 
-fn im2col_forward(
-    x: &Tensor,
+fn im2col_forward<B: Backend>(
+    x: &Tensor<B>,
     kernel_h: usize,
     kernel_w: usize,
     stride: usize,
     padding: usize,
-) -> Result<Tensor> {
+) -> Result<Tensor<B>> {
     if x.rank() != 4 {
         return Err(Error::InvalidRank {
             context: "im2col_forward",
@@ -855,7 +887,7 @@ fn im2col_forward(
         }
     }
 
-    let out_f64 = Tensor::from_f64(&col, vec![n, spatial_out, k_col])?;
+    let out_f64 = Tensor::from_f64_on(&col, vec![n, spatial_out, k_col], x.backend().clone())?;
     if dtype == DType::F64 {
         Ok(out_f64)
     } else {
@@ -863,14 +895,14 @@ fn im2col_forward(
     }
 }
 
-fn col2im_backward(
-    grad_col: &Tensor,
+fn col2im_backward<B: Backend>(
+    grad_col: &Tensor<B>,
     input_shape: &Shape,
     kernel_h: usize,
     kernel_w: usize,
     stride: usize,
     padding: usize,
-) -> Result<Tensor> {
+) -> Result<Tensor<B>> {
     let n = input_shape.dim(0)?;
     let c_in = input_shape.dim(1)?;
     let h_in = input_shape.dim(2)?;
@@ -914,7 +946,8 @@ fn col2im_backward(
         }
     }
 
-    let dx_f64 = Tensor::from_f64(&dx, vec![n, c_in, h_in, w_in])?;
+    let dx_f64 =
+        Tensor::from_f64_on(&dx, vec![n, c_in, h_in, w_in], grad_col.backend().clone())?;
     if dtype == DType::F64 {
         Ok(dx_f64)
     } else {

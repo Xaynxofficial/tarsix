@@ -3,24 +3,24 @@
 
 use as_autograd::{Tape, VarId};
 use as_core::{DType, Error, Result};
-use as_tensor::Tensor;
+use as_tensor::{Backend, CpuBackend, Tensor};
 
-use crate::init::{Rng, kaiming_normal, xavier_uniform};
+use crate::init::{Rng, kaiming_normal, xavier_uniform_on};
 use crate::module::{Module, Param};
 
-/// Fully-connected affine transformation: `y = x @ W^T + b`.
+/// Fully-connected affine transformation: `y = x @ W^T + b` on any [`Backend`].
 ///
 /// Supports arbitrary leading batch/sequence dimensions `[..., in_features] -> [..., out_features]`.
 #[derive(Debug, Clone)]
-pub struct Linear {
+pub struct Linear<B: Backend = CpuBackend> {
     /// Weight matrix of shape `[out_features, in_features]`.
-    pub weight: Param,
+    pub weight: Param<B>,
     /// Optional bias vector of shape `[out_features]`.
-    pub bias: Option<Param>,
+    pub bias: Option<Param<B>>,
 }
 
-impl Linear {
-    /// Creates a new [`Linear`] layer with Xavier uniform weight initialization.
+impl Linear<CpuBackend> {
+    /// Creates a new [`Linear`] layer on `CpuBackend` with Xavier uniform weight initialization.
     pub fn new(
         prefix: &str,
         in_features: usize,
@@ -29,11 +29,41 @@ impl Linear {
         dtype: DType,
         rng: &mut Rng,
     ) -> Result<Self> {
-        let w = xavier_uniform(vec![out_features, in_features], in_features, out_features, dtype, rng)?;
+        Self::new_on(
+            prefix,
+            in_features,
+            out_features,
+            use_bias,
+            dtype,
+            rng,
+            CpuBackend::new(),
+        )
+    }
+}
+
+impl<B: Backend> Linear<B> {
+    /// Creates a new [`Linear`] layer on any [`Backend`] (`CpuBackend`, `MetalBackend`, `CudaBackend`, etc.).
+    pub fn new_on(
+        prefix: &str,
+        in_features: usize,
+        out_features: usize,
+        use_bias: bool,
+        dtype: DType,
+        rng: &mut Rng,
+        backend: B,
+    ) -> Result<Self> {
+        let w = xavier_uniform_on(
+            vec![out_features, in_features],
+            in_features,
+            out_features,
+            dtype,
+            rng,
+            backend.clone(),
+        )?;
         let bias = if use_bias {
             Some(Param::new(
                 format!("{prefix}.bias"),
-                Tensor::zeros(vec![out_features], dtype)?,
+                Tensor::zeros_on(vec![out_features], dtype, backend)?,
             ))
         } else {
             None
@@ -46,7 +76,7 @@ impl Linear {
 
     /// Forward pass returning the output [`VarId`] and the registered parameter [`VarId`]s
     /// `(out, weight_var, bias_var)`.
-    pub fn forward(&self, tape: &mut Tape, x: VarId) -> Result<(VarId, Vec<VarId>)> {
+    pub fn forward(&self, tape: &mut Tape<B>, x: VarId) -> Result<(VarId, Vec<VarId>)> {
         let w_var = self.weight.register(tape);
         let wt = tape.transpose(w_var, 0, 1)?;
         let mm = tape.matmul(x, wt)?;
@@ -62,8 +92,8 @@ impl Linear {
     }
 }
 
-impl Module for Linear {
-    fn parameters(&self) -> Vec<&Param> {
+impl<B: Backend> Module<B> for Linear<B> {
+    fn parameters(&self) -> Vec<&Param<B>> {
         let mut p = vec![&self.weight];
         if let Some(b) = &self.bias {
             p.push(b);
@@ -71,7 +101,7 @@ impl Module for Linear {
         p
     }
 
-    fn parameters_mut(&mut self) -> Vec<&mut Param> {
+    fn parameters_mut(&mut self) -> Vec<&mut Param<B>> {
         let mut p = vec![&mut self.weight];
         if let Some(b) = &mut self.bias {
             p.push(b);
@@ -80,17 +110,17 @@ impl Module for Linear {
     }
 }
 
-/// Token / discrete-index embedding lookup table of shape `[vocab_size, embed_dim]`.
+/// Token / discrete-index embedding lookup table of shape `[vocab_size, embed_dim]` on any [`Backend`].
 #[derive(Debug, Clone)]
-pub struct Embedding {
+pub struct Embedding<B: Backend = CpuBackend> {
     /// Embedding matrix of shape `[vocab_size, embed_dim]`.
-    pub weight: Param,
+    pub weight: Param<B>,
     vocab_size: usize,
     embed_dim: usize,
 }
 
-impl Embedding {
-    /// Creates a new [`Embedding`] table initialized from `N(0, 0.02)`.
+impl Embedding<CpuBackend> {
+    /// Creates a new [`Embedding`] table on `CpuBackend` initialized from `N(0, 0.02)`.
     pub fn new(
         prefix: &str,
         vocab_size: usize,
@@ -98,15 +128,38 @@ impl Embedding {
         dtype: DType,
         rng: &mut Rng,
     ) -> Result<Self> {
-        let mut vals = Vec::with_capacity(vocab_size * embed_dim);
-        for _ in 0..(vocab_size * embed_dim) {
-            vals.push(rng.normal(0.0, 0.02));
-        }
-        let t = Tensor::from_f64(&vals, vec![vocab_size, embed_dim])?;
-        let w = if dtype == DType::F64 {
-            t
+        Self::new_on(prefix, vocab_size, embed_dim, dtype, rng, CpuBackend::new())
+    }
+}
+
+impl<B: Backend> Embedding<B> {
+    /// Creates a new [`Embedding`] table on any [`Backend`] initialized from `N(0, 0.02)`.
+    pub fn new_on(
+        prefix: &str,
+        vocab_size: usize,
+        embed_dim: usize,
+        dtype: DType,
+        rng: &mut Rng,
+        backend: B,
+    ) -> Result<Self> {
+        let numel = vocab_size * embed_dim;
+        let w = if dtype == DType::F32 {
+            let mut vals = Vec::with_capacity(numel);
+            for _ in 0..numel {
+                vals.push(rng.normal(0.0, 0.02) as f32);
+            }
+            Tensor::from_f32_on(&vals, vec![vocab_size, embed_dim], backend)?
         } else {
-            t.to_dtype(dtype)?
+            let mut vals = Vec::with_capacity(numel);
+            for _ in 0..numel {
+                vals.push(rng.normal(0.0, 0.02));
+            }
+            let t = Tensor::from_f64_on(&vals, vec![vocab_size, embed_dim], backend)?;
+            if dtype == DType::F64 {
+                t
+            } else {
+                t.to_dtype(dtype)?
+            }
         };
         Ok(Self {
             weight: Param::new(format!("{prefix}.weight"), w),
@@ -118,7 +171,7 @@ impl Embedding {
     /// Differentiable lookup for token IDs of shape `[batch, seq_len]` -> `[batch, seq_len, embed_dim]`.
     pub fn forward(
         &self,
-        tape: &mut Tape,
+        tape: &mut Tape<B>,
         indices: &[usize],
         batch: usize,
         seq_len: usize,
@@ -131,23 +184,40 @@ impl Embedding {
             });
         }
         let dtype = self.weight.dtype();
-        let mut one_hot = vec![0.0f64; total * self.vocab_size];
-        for (pos, &tok) in indices.iter().enumerate() {
-            if tok >= self.vocab_size {
-                return Err(Error::IndexOutOfBounds {
-                    index: tok,
-                    len: self.vocab_size,
-                });
+        let backend = self.weight.backend().clone();
+        let oh_t = if dtype == DType::F32 {
+            let mut one_hot = vec![0.0f32; total * self.vocab_size];
+            for (pos, &tok) in indices.iter().enumerate() {
+                if tok >= self.vocab_size {
+                    return Err(Error::IndexOutOfBounds {
+                        index: tok,
+                        len: self.vocab_size,
+                    });
+                }
+                if let Some(slot) = one_hot.get_mut(pos * self.vocab_size + tok) {
+                    *slot = 1.0;
+                }
             }
-            if let Some(slot) = one_hot.get_mut(pos * self.vocab_size + tok) {
-                *slot = 1.0;
-            }
-        }
-        let oh_f64 = Tensor::from_f64(&one_hot, vec![total, self.vocab_size])?;
-        let oh_t = if dtype == DType::F64 {
-            oh_f64
+            Tensor::from_f32_on(&one_hot, vec![total, self.vocab_size], backend)?
         } else {
-            oh_f64.to_dtype(dtype)?
+            let mut one_hot = vec![0.0f64; total * self.vocab_size];
+            for (pos, &tok) in indices.iter().enumerate() {
+                if tok >= self.vocab_size {
+                    return Err(Error::IndexOutOfBounds {
+                        index: tok,
+                        len: self.vocab_size,
+                    });
+                }
+                if let Some(slot) = one_hot.get_mut(pos * self.vocab_size + tok) {
+                    *slot = 1.0;
+                }
+            }
+            let oh_f64 = Tensor::from_f64_on(&one_hot, vec![total, self.vocab_size], backend)?;
+            if dtype == DType::F64 {
+                oh_f64
+            } else {
+                oh_f64.to_dtype(dtype)?
+            }
         };
         let oh_var = tape.var(oh_t, false);
         let w_var = self.weight.register(tape);
@@ -157,39 +227,52 @@ impl Embedding {
     }
 }
 
-impl Module for Embedding {
-    fn parameters(&self) -> Vec<&Param> {
+impl<B: Backend> Module<B> for Embedding<B> {
+    fn parameters(&self) -> Vec<&Param<B>> {
         vec![&self.weight]
     }
 
-    fn parameters_mut(&mut self) -> Vec<&mut Param> {
+    fn parameters_mut(&mut self) -> Vec<&mut Param<B>> {
         vec![&mut self.weight]
     }
 }
 
-/// Layer Normalization over the last dimension.
+/// Layer Normalization over the last dimension on any [`Backend`].
 #[derive(Debug, Clone)]
-pub struct LayerNorm {
+pub struct LayerNorm<B: Backend = CpuBackend> {
     /// Scale parameter `gamma` of shape `[dim]`.
-    pub gamma: Param,
+    pub gamma: Param<B>,
     /// Shift parameter `beta` of shape `[dim]`.
-    pub beta: Param,
+    pub beta: Param<B>,
     /// Numerical stability epsilon.
     pub eps: f64,
 }
 
-impl LayerNorm {
-    /// Creates a new [`LayerNorm`] layer.
+impl LayerNorm<CpuBackend> {
+    /// Creates a new [`LayerNorm`] layer on `CpuBackend`.
     pub fn new(prefix: &str, dim: usize, eps: f64, dtype: DType) -> Result<Self> {
+        Self::new_on(prefix, dim, eps, dtype, CpuBackend::new())
+    }
+}
+
+impl<B: Backend> LayerNorm<B> {
+    /// Creates a new [`LayerNorm`] layer on any [`Backend`].
+    pub fn new_on(prefix: &str, dim: usize, eps: f64, dtype: DType, backend: B) -> Result<Self> {
         Ok(Self {
-            gamma: Param::new(format!("{prefix}.gamma"), Tensor::ones(vec![dim], dtype)?),
-            beta: Param::new(format!("{prefix}.beta"), Tensor::zeros(vec![dim], dtype)?),
+            gamma: Param::new(
+                format!("{prefix}.gamma"),
+                Tensor::ones_on(vec![dim], dtype, backend.clone())?,
+            ),
+            beta: Param::new(
+                format!("{prefix}.beta"),
+                Tensor::zeros_on(vec![dim], dtype, backend)?,
+            ),
             eps,
         })
     }
 
     /// Forward pass normalizing along the last axis.
-    pub fn forward(&self, tape: &mut Tape, x: VarId) -> Result<(VarId, Vec<VarId>)> {
+    pub fn forward(&self, tape: &mut Tape<B>, x: VarId) -> Result<(VarId, Vec<VarId>)> {
         let x_val = tape.value(x)?;
         let rank = x_val.rank();
         if rank == 0 {
@@ -201,12 +284,13 @@ impl LayerNorm {
         }
         let last_axis = rank - 1;
         let dtype = x_val.dtype();
+        let backend = x_val.backend().clone();
 
         let mean = tape.mean_axis(x, last_axis, true)?;
         let centered = tape.sub(x, mean)?;
         let sq = tape.mul(centered, centered)?;
         let var = tape.mean_axis(sq, last_axis, true)?;
-        let eps_var = tape.var(Tensor::full(vec![], self.eps, dtype)?, false);
+        let eps_var = tape.var(Tensor::full_on(vec![], self.eps, dtype, backend)?, false);
         let var_eps = tape.add(var, eps_var)?;
         let std = tape.sqrt(var_eps)?;
         let norm = tape.div(centered, std)?;
@@ -219,36 +303,46 @@ impl LayerNorm {
     }
 }
 
-impl Module for LayerNorm {
-    fn parameters(&self) -> Vec<&Param> {
+impl<B: Backend> Module<B> for LayerNorm<B> {
+    fn parameters(&self) -> Vec<&Param<B>> {
         vec![&self.gamma, &self.beta]
     }
 
-    fn parameters_mut(&mut self) -> Vec<&mut Param> {
+    fn parameters_mut(&mut self) -> Vec<&mut Param<B>> {
         vec![&mut self.gamma, &mut self.beta]
     }
 }
 
-/// Root Mean Square Normalization (`x / sqrt(mean(x^2) + eps) * weight`).
+/// Root Mean Square Normalization (`x / sqrt(mean(x^2) + eps) * weight`) on any [`Backend`].
 #[derive(Debug, Clone)]
-pub struct RmsNorm {
+pub struct RmsNorm<B: Backend = CpuBackend> {
     /// Scale parameter of shape `[dim]`.
-    pub weight: Param,
+    pub weight: Param<B>,
     /// Numerical stability epsilon.
     pub eps: f64,
 }
 
-impl RmsNorm {
-    /// Creates a new [`RmsNorm`] layer.
+impl RmsNorm<CpuBackend> {
+    /// Creates a new [`RmsNorm`] layer on `CpuBackend`.
     pub fn new(prefix: &str, dim: usize, eps: f64, dtype: DType) -> Result<Self> {
+        Self::new_on(prefix, dim, eps, dtype, CpuBackend::new())
+    }
+}
+
+impl<B: Backend> RmsNorm<B> {
+    /// Creates a new [`RmsNorm`] layer on any [`Backend`].
+    pub fn new_on(prefix: &str, dim: usize, eps: f64, dtype: DType, backend: B) -> Result<Self> {
         Ok(Self {
-            weight: Param::new(format!("{prefix}.weight"), Tensor::ones(vec![dim], dtype)?),
+            weight: Param::new(
+                format!("{prefix}.weight"),
+                Tensor::ones_on(vec![dim], dtype, backend)?,
+            ),
             eps,
         })
     }
 
     /// Forward pass normalizing along the last axis.
-    pub fn forward(&self, tape: &mut Tape, x: VarId) -> Result<(VarId, Vec<VarId>)> {
+    pub fn forward(&self, tape: &mut Tape<B>, x: VarId) -> Result<(VarId, Vec<VarId>)> {
         let x_val = tape.value(x)?;
         let rank = x_val.rank();
         if rank == 0 {
@@ -260,10 +354,11 @@ impl RmsNorm {
         }
         let last_axis = rank - 1;
         let dtype = x_val.dtype();
+        let backend = x_val.backend().clone();
 
         let sq = tape.mul(x, x)?;
         let ms = tape.mean_axis(sq, last_axis, true)?;
-        let eps_var = tape.var(Tensor::full(vec![], self.eps, dtype)?, false);
+        let eps_var = tape.var(Tensor::full_on(vec![], self.eps, dtype, backend)?, false);
         let ms_eps = tape.add(ms, eps_var)?;
         let rms = tape.sqrt(ms_eps)?;
         let norm = tape.div(x, rms)?;
@@ -274,12 +369,12 @@ impl RmsNorm {
     }
 }
 
-impl Module for RmsNorm {
-    fn parameters(&self) -> Vec<&Param> {
+impl<B: Backend> Module<B> for RmsNorm<B> {
+    fn parameters(&self) -> Vec<&Param<B>> {
         vec![&self.weight]
     }
 
-    fn parameters_mut(&mut self) -> Vec<&mut Param> {
+    fn parameters_mut(&mut self) -> Vec<&mut Param<B>> {
         vec![&mut self.weight]
     }
 }
@@ -305,24 +400,35 @@ impl Dropout {
         Ok(Self { p, training: true })
     }
 
-    /// Applies inverted dropout during training, or identity during evaluation.
-    pub fn forward(&self, tape: &mut Tape, x: VarId, rng: &mut Rng) -> Result<VarId> {
+    /// Applies inverted dropout during training, or identity during evaluation, on any [`Backend`].
+    pub fn forward<B: Backend>(&self, tape: &mut Tape<B>, x: VarId, rng: &mut Rng) -> Result<VarId> {
         if !self.training || self.p == 0.0 {
             return Ok(x);
         }
         let val = tape.value(x)?;
         let numel = val.numel();
         let dtype = val.dtype();
+        let dims = val.dims().to_vec();
+        let backend = val.backend().clone();
         let scale = 1.0 / (1.0 - self.p);
-        let mut mask_vals = Vec::with_capacity(numel);
-        for _ in 0..numel {
-            mask_vals.push(if rng.next_f64() < self.p { 0.0 } else { scale });
-        }
-        let mask_f64 = Tensor::from_f64(&mask_vals, val.dims().to_vec())?;
-        let mask_t = if dtype == DType::F64 {
-            mask_f64
+        let mask_t = if dtype == DType::F32 {
+            let scale_f32 = scale as f32;
+            let mut mask_vals = Vec::with_capacity(numel);
+            for _ in 0..numel {
+                mask_vals.push(if rng.next_f64() < self.p { 0.0 } else { scale_f32 });
+            }
+            Tensor::from_f32_on(&mask_vals, dims, backend)?
         } else {
-            mask_f64.to_dtype(dtype)?
+            let mut mask_vals = Vec::with_capacity(numel);
+            for _ in 0..numel {
+                mask_vals.push(if rng.next_f64() < self.p { 0.0 } else { scale });
+            }
+            let mask_f64 = Tensor::from_f64_on(&mask_vals, dims, backend)?;
+            if dtype == DType::F64 {
+                mask_f64
+            } else {
+                mask_f64.to_dtype(dtype)?
+            }
         };
         let mask = tape.var(mask_t, false);
         tape.mul(x, mask)

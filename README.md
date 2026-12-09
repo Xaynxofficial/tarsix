@@ -193,7 +193,7 @@ cargo run --release -p as-cli -- predict /tmp/model.asck "0.1,0.1"
 
 **Train a mini Causal Transformer from scratch & chat:**
 ```bash
-cargo run --release -p as-cli -- demo-chat $'S: merhaba\nC:'
+cargo run --release -p as-cli -- demo-chat $'Q: hello\nA:'
 ```
 
 ### 3. LoRA Fine-Tuning, 4-Bit Quantization (`Q4Linear`) & YOLO Object Detection

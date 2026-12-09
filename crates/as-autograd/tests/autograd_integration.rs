@@ -167,3 +167,37 @@ fn gradient_accumulation_across_microbatches() {
     assert!((g[0] - 5.0).abs() < 1e-12);
     assert!((g[1] - 7.0).abs() < 1e-12);
 }
+
+#[test]
+fn generic_backend_tape_and_dual_tensor() {
+    use as_tensor::{Backend, CpuBackend};
+
+    fn train_step<B: Backend>(backend: B) -> (f32, Vec<f32>) {
+        let mut tape = Tape::<B>::new();
+        let x = tape.var(
+            Tensor::from_f32_on(&[1.0, -2.0, 0.5, 3.0], vec![2, 2], backend.clone()).unwrap(),
+            false,
+        );
+        let w = tape.var(
+            Tensor::from_f32_on(&[0.5, -0.25, 1.0, 0.75], vec![2, 2], backend.clone()).unwrap(),
+            true,
+        );
+        let b = tape.var(Tensor::from_f32_on(&[0.1, -0.2], vec![1, 2], backend).unwrap(), true);
+
+        let h = tape.matmul(x, w).unwrap();
+        let hb = tape.add(h, b).unwrap();
+        let act = tape.relu(hb).unwrap();
+        let sq = tape.powf(act, 2.0).unwrap();
+        let loss = tape.mean(sq).unwrap();
+
+        let loss_val = tape.value(loss).unwrap().to_f32_vec().unwrap()[0];
+        let grads = tape.backward(loss).unwrap();
+        let gw = grads.get(w).unwrap().to_f32_vec().unwrap();
+        (loss_val, gw)
+    }
+
+    let (loss, gw) = train_step(CpuBackend::new());
+    assert!(loss > 0.0 && loss.is_finite());
+    assert_eq!(gw.len(), 4);
+    assert!(gw.iter().all(|v| v.is_finite()));
+}

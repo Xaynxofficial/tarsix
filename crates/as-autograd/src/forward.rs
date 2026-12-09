@@ -1,18 +1,20 @@
 //! Forward-mode automatic differentiation using dual tensors (Jacobian-Vector Products).
 
+use as_backend::Backend;
 use as_core::{DType, Error, Result};
-use as_tensor::Tensor;
+use as_tensor::{CpuBackend, Tensor};
 
-/// A dual tensor pairing a `primal` value with its directional derivative `tangent` (JVP).
+/// A dual tensor pairing a `primal` value with its directional derivative `tangent` (JVP)
+/// on any [`Backend`] (`CpuBackend`, `MetalBackend`, `CudaBackend`, etc.).
 #[derive(Debug, Clone)]
-pub struct DualTensor {
-    primal: Tensor,
-    tangent: Tensor,
+pub struct DualTensor<B: Backend = CpuBackend> {
+    primal: Tensor<B>,
+    tangent: Tensor<B>,
 }
 
-impl DualTensor {
+impl<B: Backend> DualTensor<B> {
     /// Creates a new [`DualTensor`], validating matching shapes and dtypes.
-    pub fn new(primal: Tensor, tangent: Tensor) -> Result<Self> {
+    pub fn new(primal: Tensor<B>, tangent: Tensor<B>) -> Result<Self> {
         if primal.shape() != tangent.shape() {
             return Err(Error::ShapeMismatch {
                 context: "DualTensor::new",
@@ -30,18 +32,22 @@ impl DualTensor {
     }
 
     /// Creates a constant dual tensor with zero tangent.
-    pub fn constant(primal: Tensor) -> Result<Self> {
-        let tangent = Tensor::zeros(primal.dims().to_vec(), primal.dtype())?;
+    pub fn constant(primal: Tensor<B>) -> Result<Self> {
+        let tangent = Tensor::zeros_on(
+            primal.dims().to_vec(),
+            primal.dtype(),
+            primal.backend().clone(),
+        )?;
         Ok(Self { primal, tangent })
     }
 
     /// Returns the primal tensor.
-    pub fn primal(&self) -> &Tensor {
+    pub fn primal(&self) -> &Tensor<B> {
         &self.primal
     }
 
     /// Returns the tangent (directional derivative) tensor.
-    pub fn tangent(&self) -> &Tensor {
+    pub fn tangent(&self) -> &Tensor<B> {
         &self.tangent
     }
 
@@ -111,7 +117,7 @@ impl DualTensor {
     /// Forward-mode square root: `d(sqrt(x)) = dx / (2 * sqrt(x))`.
     pub fn sqrt(&self) -> Result<Self> {
         let primal = self.primal.sqrt()?;
-        let two = Tensor::full(vec![], 2.0, primal.dtype())?;
+        let two = Tensor::full_on(vec![], 2.0, primal.dtype(), primal.backend().clone())?;
         let tangent = self.tangent.div(&primal.mul(&two)?)?;
         Ok(Self { primal, tangent })
     }
@@ -119,6 +125,7 @@ impl DualTensor {
     /// Forward-mode ReLU.
     pub fn relu(&self) -> Result<Self> {
         let primal = self.primal.relu()?;
+        let backend = self.primal.backend().clone();
         let mask = match self.primal.dtype() {
             DType::F32 => {
                 let v: Vec<f32> = self
@@ -127,7 +134,7 @@ impl DualTensor {
                     .into_iter()
                     .map(|x| if x > 0.0 { 1.0 } else { 0.0 })
                     .collect();
-                Tensor::from_f32(&v, self.primal.dims().to_vec())?
+                Tensor::from_f32_on(&v, self.primal.dims().to_vec(), backend)?
             }
             DType::F64 => {
                 let v: Vec<f64> = self
@@ -136,7 +143,7 @@ impl DualTensor {
                     .into_iter()
                     .map(|x| if x > 0.0 { 1.0 } else { 0.0 })
                     .collect();
-                Tensor::from_f64(&v, self.primal.dims().to_vec())?
+                Tensor::from_f64_on(&v, self.primal.dims().to_vec(), backend)?
             }
             dtype => {
                 return Err(Error::UnsupportedDType {
@@ -154,7 +161,12 @@ impl DualTensor {
     /// Forward-mode power rule: `d(x^p) = p * x^(p-1) * dx`.
     pub fn powf(&self, p: f64) -> Result<Self> {
         let primal = self.primal.powf(p)?;
-        let p_t = Tensor::full(vec![], p, self.primal.dtype())?;
+        let p_t = Tensor::full_on(
+            vec![],
+            p,
+            self.primal.dtype(),
+            self.primal.backend().clone(),
+        )?;
         let tangent = self
             .primal
             .powf(p - 1.0)?
