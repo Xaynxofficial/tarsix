@@ -95,12 +95,23 @@ flowchart TB
 | **Hardware Scheduler** | Dynamic host CPU + live Apple Silicon Metal GPU discovery (`DeviceRegistry`), **Roofline Cost-Model Op Placement** (`CpuOnly`, `PreferGpu`, `CostModelAuto`), **ASAP Parallel DAG Wave Scheduler**, and `std::thread::scope` multi-branch concurrent execution (`as-scheduler`). |
 | **Model Profiler & Runtime** | Op-level execution profiling (`OpProfile`), FLOPs & memory bandwidth (GB/s), **Roofline Bottleneck Classification** (`ComputeBound`/`MemoryBound`/`Overhead`), peak live memory tracking, **`chrome://tracing` / Perfetto JSON export**, **SVG Flamegraph timelines**, and CLI/Markdown summary tables (`as-runtime`). |
 | **Automatic Differentiation** | Panic-free reverse-mode `Tape` with broadcast unbroadcasting, differentiable `im2col`/`col2im`, multi-step gradient accumulation, just-in-time recomputing **gradient checkpointing**, forward-mode `DualTensor` (JVP), and central finite-difference `gradcheck`. |
-| **Training Pipeline & NN** | Declarative **`Trainer` engine** (`as-train`) with microbatch **gradient accumulation**, **loss scaling**, global L2 clipping, pluggable **`Callback` hooks** (`EarlyStopping`, `BestCheckpointCallback`, `JsonlLoggerCallback`), checksummed full-resume **`TrainState` (`ASTS`)**, `LoRALinear`, `TransformerBlock`, `AdamW`, `CosineAnnealingLr`, CSV I/O, and SVG charts. |
+| **Training Pipeline & NN** | Backend-generic (`CpuBackend` / `MetalBackend` / `CudaBackend`) `Param<B>`, `Linear<B>`, `Embedding<B>`, `LayerNorm<B>`, `RmsNorm<B>`, `TransformerBlock<B>`, **Tiled FlashAttention-2** (`O(T)` memory online-softmax forward + recomputing backward), **Sparse Mixture-of-Experts (`MoeLayer`, Top-K routing + Switch load-balancing loss)**, **Automatic Mixed Precision (`GradScaler` + `MixedPrecisionOptimizer` for `BF16`/`F16`)**, declarative **`Trainer`** (`as-train`), `LoRALinear`, `AdamW`, `CosineAnnealingLr`, CSV I/O, and zero-dependency **PNG & SVG charts**. |
 | **Model Hub & Interop** | Zero-dependency **`as-hub`** with pure safe Rust **FIPS 180-4 SHA-256**, content-addressable `ModelCache`, searchable `ModelCard`/`ModelQuery` registry, **Sharded Safetensors (`model.safetensors.index.json`)** loader with path-traversal blocking, and bounded JSON/Safetensors parser (`as-io`). |
 | **Inference Server** | Zero-dependency hardened **HTTP/1.1 + SSE** server (`as-serve`) with real concurrent **`DynamicBatcher`**, vLLM-style **`ContinuousBatcher`** (iteration-level token scheduling), OpenAI-compatible `/v1/chat/completions` (JSON & SSE streaming), `/v1/infer`, `/v1/models`, `/health`, and **Prometheus `/metrics`**. |
-| **Distributed Compute** | Zero-dependency **`as-dist`** with bandwidth-optimal **Ring-AllReduce** (`Sum`/`Mean`/`Max`/`Min`), `Broadcast`, `AllGather`, `Barrier`, local `LocalCluster`, multi-machine **`TcpCommunicator`** (`ASDC` checksummed framing), **`DistributedDataParallel` (DDP)**, and Megatron-LM **Tensor Parallelism** (`ColumnParallelLinear`, `RowParallelLinear`, `TensorParallelMlp`). |
-| **LLM & Vision Engines** | Multi-architecture HuggingFace LLM loader (`Llama-2/3`, `Qwen2/2.5`, `SmolLM/SmolLM2`, `Mistral`), GQA, RoPE, **`PagedKvCache` (PagedAttention + CoW prefix sharing)**, BPE tokenizer, **Int8 & 4-bit `Q4Linear`**, plus **ViT**, **CNN**, and trainable **YOLO `ObjectDetector`** (`BBox`, `IoU`, `NMS`). |
+| **Distributed Compute** | Zero-dependency **`as-dist`** with bandwidth-optimal **Ring-AllReduce** (`Sum`/`Mean`/`Max`/`Min`), `Broadcast`, `AllGather`, `Barrier`, local `LocalCluster`, multi-machine **`TcpCommunicator`** (`ASDC` checksummed framing), **`DistributedDataParallel` (DDP)**, **ZeRO-1/2/3 & FSDP (`ZeroOptimizer`, `ShardingStrategy::FullShard`)**, **1F1B Pipeline Parallelism (`build_1f1b_schedule`, `partition_layers`, `run_pipeline_step`)**, and Megatron-LM **Tensor Parallelism** (`ColumnParallelLinear`, `RowParallelLinear`, `TensorParallelMlp`). |
+| **LLM & Vision Engines** | Multi-architecture HuggingFace LLM loader (`Llama-2/3`, `Qwen2/2.5`, `SmolLM/SmolLM2`, `Mistral`), GQA, RoPE, **`PagedKvCache` (PagedAttention + CoW prefix sharing)**, BPE tokenizer, **Int8 & 4-bit `Q4Linear`**, end-to-end **Sparse-MoE Legal LLM CLI (`train-legal` / `ask-legal`)**, plus **ViT**, **CNN**, trainable **YOLO `ObjectDetector`** (`BBox`, `IoU`, `NMS`), and zero-dependency **PNG encoder & detection overlays** (`encode_rgb_png`, `render_detections_png`). |
 | **Hardware Acceleration** | Multi-core `std::thread::scope` cache-blocked CPU GEMM (100% safe Rust), Apple Silicon **`as-metal`** (Zero-Copy Unified Memory `MetalBuffer`, `MetalCommandBatch`, Tiled GEMM, RMSNorm, Softmax, SwiGLU, RoPE, Q4 MatVec), dynamic **`as-cuda`** (Linux NVIDIA CUDA / `cuBLAS` `dlopen` driver + LLM CUDA kernels), and differential consistency testing (`as-accel`). |
+
+### Large-Scale Training Stack (Single Device → Cluster)
+
+Tarsix composes modern large-model training primitives directly in safe Rust with zero external crates:
+
+| Layer | Tarsix Primitives | Scaling Impact |
+| :--- | :--- | :--- |
+| **GPU Execution** | `Tensor<B>`, `Tape<B>`, `TransformerBlock<B>`, `AdamW<B>` (`MetalBackend` / `CudaBackend`) | End-to-end native GPU forward, autograd backward, and optimizer updates |
+| **Memory & Precision** | `MixedPrecisionOptimizer` (`BF16`/`F16` + FP32 master weights + `GradScaler`), `flash_attention_forward`/`backward`, gradient checkpointing | Halves weight/activation footprint & eliminates $O(T^2)$ attention matrices |
+| **Data & State Sharding** | `DistributedDataParallel` (DDP), `ZeroOptimizer` (`ZeroStage1`/`ZeroStage2`/`FullShard` FSDP) | Partitions optimizer states, gradients, and parameters by `world_size` |
+| **Model & Expert Parallelism** | `ColumnParallelLinear` / `RowParallelLinear` (TP), `build_1f1b_schedule` + `run_pipeline_step` (1F1B PP), `MoeLayer` (Top-K Sparse MoE) | Enables 3D parallelism & sparse capacity scaling across deep multi-node models |
 
 ---
 
@@ -163,7 +174,7 @@ Clone the repo and run commands directly — no Python environment required:
 git clone https://github.com/Xaynxofficial/tarsix.git
 cd tarsix
 
-# Verify all 52 unit, numerical, compiler, scheduler, server, distributed, and security tests
+# Verify all 83 unit, numerical, GPU, AMP, FlashAttention, ZeRO/FSDP, 1F1B pipeline, MoE, compiler, scheduler, server, and security tests
 cargo test --workspace
 
 # Show detected CPU/GPU hardware & security posture
@@ -194,6 +205,21 @@ cargo run --release -p as-cli -- predict /tmp/model.asck "0.1,0.1"
 **Train a mini Causal Transformer from scratch & chat:**
 ```bash
 cargo run --release -p as-cli -- demo-chat $'Q: hello\nA:'
+```
+
+**Train a Sparse-MoE Legal Transformer LLM from scratch (~0.88M params, PNG loss curve & live Q&A):**
+```bash
+# Train 3-layer Causal Transformer + 4-expert Top-2 Sparse MoE on data/legal_corpus.txt
+cargo run --release -p as-cli -- train-legal data/legal_corpus.txt models/tarsix_legal_v1.asck 15
+
+# Ask live legal questions against the verified FNV-1a .asck checkpoint
+cargo run --release -p as-cli -- ask-legal models/tarsix_legal_v1.asck "What are the essential elements of a valid contract?"
+```
+
+**Train & run YOLO Object Detection (outputs verified `.asck` checkpoint + `.png` chart & detection overlay):**
+```bash
+cargo run --release -p as-cli -- train-yolo /tmp/yolo_model.asck 60
+cargo run --release -p as-cli -- detect-yolo /tmp/yolo_model.asck /tmp/yolo_sample.ppm
 ```
 
 ### 3. LoRA Fine-Tuning, 4-Bit Quantization (`Q4Linear`) & YOLO Object Detection
@@ -274,8 +300,11 @@ Calls the native multi-core Rust library directly via C ABI with zero `pip` depe
 # Build native shared library (target/release/libas_wasm.dylib | .so | .dll)
 cargo build -p as-wasm --release
 
-# Run Python example
+# Run basic tensor C-ABI smoke test
 python3 sdk/python/tarsix.py
+
+# Train a full neural chat model in pure Python powered by the native Rust Tarsix engine (zero PyTorch/NumPy)
+python3 examples/train_in_python.py
 ```
 
 ```python
@@ -337,16 +366,16 @@ Reproducible measurements collected via `cargo run --release -p as-bench` on **A
 - `crates/as-graph` — Graph Compiler (`O0`–`O3`), Constant Folding, CSE, Algebraic Simplify, `FusedLinear`, shape inference, `ASGR` codec
 - `crates/as-scheduler` — Hardware Scheduler: dynamic CPU/Metal discovery, cost-model placement, parallel DAG wave execution
 - `crates/as-autograd` — Reverse-mode `Tape`, checkpointing, forward-mode `DualTensor`, `gradcheck`
-- `crates/as-nn` — Neural network layers, `LoRALinear`, activations, losses, attention, Transformer
-- `crates/as-optim` — `Sgd`, `Adam`, `AdamW`, LR schedulers, gradient clipping
-- `crates/as-train` — Training Pipeline: declarative `Trainer`, `Callback`s (`EarlyStopping`, `BestCheckpoint`, JSONL), `TrainState` resume, `Dataset`, `DataLoader`, CSV, `ASCK`, SVG charts
+- `crates/as-nn` — Backend-generic neural network layers (`Linear<B>`, `Embedding<B>`, `TransformerBlock<B>`), `LoRALinear`, **FlashAttention-2**, **Sparse `MoeLayer`** (Top-K router + Switch aux loss), activations, losses
+- `crates/as-optim` — Backend-generic `Sgd<B>`, `Adam<B>`, `AdamW<B>`, **Automatic Mixed Precision (`GradScaler`, `MixedPrecisionOptimizer`)**, LR schedulers, gradient clipping
+- `crates/as-train` — Training Pipeline: declarative `Trainer`, `Callback`s (`EarlyStopping`, `BestCheckpoint`, JSONL), `TrainState` resume, `Dataset`, `DataLoader`, CSV, `ASCK`, zero-dependency **PNG & SVG charts**
 - `crates/as-io` — Bounded JSON parser, Safetensors reader/writer, `ModelConfig`
 - `crates/as-hub` — Model Hub: pure Rust SHA-256, content-addressable `ModelCache`, searchable `ModelCard` registry, sharded Safetensors loader
 - `crates/as-runtime` — `InferenceSession`, op-level Model Profiler, Roofline analysis, Chrome Trace JSON & SVG flamegraphs
 - `crates/as-serve` — Inference Server: hardened HTTP/1.1 + SSE, `DynamicBatcher`, OpenAI `/v1/chat/completions`, `/v1/infer`, Prometheus `/metrics`
-- `crates/as-dist` — Distributed Compute: Ring-AllReduce, `LocalCluster`, `TcpCommunicator` (`ASDC` framing), `DistributedDataParallel` (DDP)
+- `crates/as-dist` — Distributed Compute: Ring-AllReduce, `LocalCluster`, `TcpCommunicator` (`ASDC` framing), `DistributedDataParallel` (DDP), **ZeRO-1/2/3 & FSDP (`ZeroOptimizer`)**, **1F1B Pipeline Parallelism**, and **Tensor Parallelism**
 - `crates/as-llm` — Multi-architecture LLM decoder, GQA, RoPE, KV-Cache, BPE, Int8 & Q4 quantization
-- `crates/as-vision` — Image preprocessing, `PatchEmbed`, `VisionTransformer`, `CnnClassifier`, YOLO `ObjectDetector`
+- `crates/as-vision` — Image preprocessing, `PatchEmbed`, `VisionTransformer`, `CnnClassifier`, YOLO `ObjectDetector`, zero-dependency **PNG encoder & detection overlays**
 - `crates/as-accel` — Hardware discovery, MSL/WGSL/CUDA kernels, differential consistency harness
 - `crates/as-wasm` — Zero-dependency WebAssembly & native C-ABI `cdylib`
 - `crates/as-cli` — Command-line interface (`as-cli`)
