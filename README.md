@@ -1,6 +1,10 @@
 <div align="center">
 
-<img src="docs/assets/tarsix-logo.png" alt="TARSIX" width="440" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tarsix-logo-dark.jpg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/tarsix-logo.png" />
+  <img src="docs/assets/tarsix-logo-dark.jpg" alt="TARSIX" width="440" />
+</picture>
 
 **Independent, Zero-Dependency, Memory-Safe AI Computing Infrastructure**
 
