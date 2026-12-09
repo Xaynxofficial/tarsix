@@ -1,6 +1,6 @@
 <div align="center">
 
-# TARSIX
+<img src="docs/assets/tarsix-logo.png" alt="TARSIX" width="440" />
 
 **Independent, Zero-Dependency, Memory-Safe AI Computing Infrastructure**
 
